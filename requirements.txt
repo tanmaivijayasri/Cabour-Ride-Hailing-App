@@ -1,0 +1,7 @@
+Flask
+Flask-SQLAlchemy
+requests
+Werkzeug
+pillow
+opencv-python-headless
+gunicorn

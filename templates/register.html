@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Create account — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="auth-wrap">
+  <div class="auth-card">
+    <h2>Create your account</h2>
+    <p class="auth-sub">You'll verify your identity with a short video right after this.</p>
+
+    <form method="POST">
+      <div class="role-toggle">
+        <label><input type="radio" name="role" value="user" checked><span>I need rides</span></label>
+        <label><input type="radio" name="role" value="captain"><span>I want to drive</span></label>
+      </div>
+
+      <div class="field">
+        <label for="name">Full name</label>
+        <input id="name" type="text" name="name" required>
+      </div>
+      <div class="field">
+        <label for="email">Email</label>
+        <input id="email" type="email" name="email" required>
+      </div>
+      <div class="field">
+        <label for="phone">Phone number</label>
+        <input id="phone" type="tel" name="phone" pattern="[6-9][0-9]{9}" maxlength="10" placeholder="10-digit mobile number" required>
+        <div class="field-hint">Format: 10 digits, starting with 6, 7, 8 or 9.</div>
+      </div>
+      <div class="field">
+        <label for="gender">Gender</label>
+        <select id="gender" name="gender" required>
+          <option value="">Select</option>
+          <option value="male">Male</option>
+          <option value="female">Female</option>
+          <option value="other">Other</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="password">Password</label>
+        <input id="password" type="password" name="password" minlength="6" required>
+      </div>
+
+      <button class="btn-block" type="submit">Continue to profile setup</button>
+    </form>
+
+    <p class="auth-switch">Already have an account? <a href="{{ url_for('login') }}">Log in</a></p>
+  </div>
+</div>
+{% endblock %}

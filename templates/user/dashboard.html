@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap">
+
+  <div class="greet-card">
+    <div>
+      <h1>Welcome back, {{ acc.name.split(' ')[0] }} 👋</h1>
+      <p>{{ ride_count }} completed ride{{ 's' if ride_count != 1 else '' }} so far.</p>
+    </div>
+    <span class="status-chip {{ acc.status }}">{{ acc.status | capitalize }}</span>
+  </div>
+
+  {% if acc.status == 'pending' %}
+    <div class="note-box">Your account is awaiting admin approval. You can browse fares now, but booking unlocks once approved.</div>
+  {% elif acc.status == 'rejected' %}
+    <div class="note-box">Your account application was rejected. Please contact support.</div>
+  {% endif %}
+
+  {% if active_ride %}
+  <div class="panel" style="border-left:5px solid var(--taxi);">
+    <h2 style="margin-bottom:6px;">Current ride — {{ active_ride.ride_code }}</h2>
+    <p style="margin-top:0;">{{ active_ride.pickup }} → {{ active_ride.drop }} · ₹{{ active_ride.fare }} · {{ active_ride.vehicle_type | capitalize }}
+      · <span class="pill {{ active_ride.status }}">{{ active_ride.status | capitalize }}</span></p>
+
+    {% if active_ride.status == 'requested' %}
+      <p style="margin:0;">Waiting for a captain to accept your ride.</p>
+    {% elif active_ride.captain %}
+      <p style="margin:0;">Captain: {{ active_ride.captain.name }} · {{ active_ride.captain.vehicle_number }}</p>
+      <a class="btn-block" style="width:auto;display:inline-block;margin-top:12px;" href="{{ url_for('user_ride_detail', ride_id=active_ride.id) }}">Track live location →</a>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  <div class="card-grid">
+    <a class="opt-card" href="{{ url_for('user_dashboard') }}">
+      <span class="tag gold">Overview</span>
+      <h3>Dashboard</h3>
+      <p>Your account status and ride summary at a glance.</p>
+      <span class="go">You're here →</span>
+    </a>
+
+    <a class="opt-card" href="{{ url_for('price_compare') }}">
+      <span class="tag mint">Compare</span>
+      <h3>Price Comparison</h3>
+      <p>See our fare next to Ola, Uber and Rapido for the same trip.</p>
+      <span class="go">Compare now →</span>
+    </a>
+
+    <a class="opt-card" href="{{ url_for('book_cab') }}">
+      <span class="tag gold">Book</span>
+      <h3>Book a Cab</h3>
+      <p>Choose pickup &amp; drop from our verified points and ride.</p>
+      <span class="go">Book a ride →</span>
+    </a>
+
+    <a class="opt-card" href="{{ url_for('user_link_accounts') }}" style="border: 1px solid #00b4d8;">
+      <span class="tag mint">Live Accounts</span>
+      <h3>Link Accounts</h3>
+      <p>Connect Uber, Ola, and Rapido via Mobile+OTP for 100% real live prices.</p>
+      <span class="go">Manage accounts →</span>
+    </a>
+
+    <a class="opt-card" href="{{ url_for('user_history') }}">
+      <span class="tag rose">History</span>
+      <h3>Ride History</h3>
+      <p>All your past rides, downloadable as a spreadsheet.</p>
+      <span class="go">View history →</span>
+    </a>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Feedback — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap" style="max-width:560px;">
+  <div class="panel">
+    <h2>Feedback for ride {{ ride.ride_code }}</h2>
+    <p>{{ ride.pickup }} → {{ ride.drop }} · ₹{{ ride.fare }}</p>
+
+    <form method="POST">
+      <div class="field">
+        <label for="rating">Rating (1–5)</label>
+        <select id="rating" name="rating" required>
+          <option value="5">5 — Excellent</option>
+          <option value="4">4 — Good</option>
+          <option value="3">3 — Okay</option>
+          <option value="2">2 — Poor</option>
+          <option value="1">1 — Very poor</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="comments">Comments (optional)</label>
+        <textarea id="comments" name="comments" rows="3"></textarea>
+      </div>
+      <button class="btn-block green" type="submit">Submit feedback</button>
+    </form>
+  </div>
+</div>
+{% endblock %}

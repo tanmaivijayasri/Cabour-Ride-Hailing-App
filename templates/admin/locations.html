@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}Pickup/Drop Points — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap">
+  <div class="panel">
+    <h2>Add a pickup/drop point</h2>
+    <p>Only locations added here can be used for price comparison and bookings. Leave a rate blank to use the platform default (₹{{ defaults.bike }}/km bike, ₹{{ defaults.auto }}/km auto, ₹{{ defaults.car }}/km car).</p>
+    <form method="POST">
+      <div class="two-col">
+        <div class="field">
+          <label for="name">Location name</label>
+          <input id="name" type="text" name="name" required>
+        </div>
+        <div class="field">
+          <label for="latitude">Latitude</label>
+          <input id="latitude" type="number" step="any" name="latitude" required>
+        </div>
+      </div>
+      <div class="two-col">
+        <div class="field">
+          <label for="longitude">Longitude</label>
+          <input id="longitude" type="number" step="any" name="longitude" required>
+        </div>
+        <div></div>
+      </div>
+      <div class="two-col" style="grid-template-columns:repeat(3,1fr);">
+        <div class="field">
+          <label for="price_bike">Bike ₹/km (optional)</label>
+          <input id="price_bike" type="number" step="0.1" name="price_bike" placeholder="{{ defaults.bike }}">
+        </div>
+        <div class="field">
+          <label for="price_auto">Auto ₹/km (optional)</label>
+          <input id="price_auto" type="number" step="0.1" name="price_auto" placeholder="{{ defaults.auto }}">
+        </div>
+        <div class="field">
+          <label for="price_car">Car ₹/km (optional)</label>
+          <input id="price_car" type="number" step="0.1" name="price_car" placeholder="{{ defaults.car }}">
+        </div>
+      </div>
+      <button class="btn-block" type="submit">Add location</button>
+    </form>
+  </div>
+
+  <div class="panel">
+    <h2>Current locations &amp; pricing</h2>
+    <p>Update the per-km rate for any location — it applies the next time that point is used as a pickup, for both the price comparison page and live bookings.</p>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr><th>Name</th><th>Lat</th><th>Lng</th><th>Bike ₹/km</th><th>Auto ₹/km</th><th>Car ₹/km</th><th></th></tr></thead>
+        <tbody>
+          {% for l in locations %}
+          <tr>
+            <form method="POST" action="{{ url_for('admin_update_location_price', location_id=l.id) }}">
+            <td>{{ l.name }}</td>
+            <td>{{ l.latitude }}</td>
+            <td>{{ l.longitude }}</td>
+            <td><input type="number" step="0.1" name="price_bike" value="{{ l.price_bike if l.price_bike is not none else '' }}" placeholder="{{ defaults.bike }}" style="width:90px;padding:6px 8px;border:1px solid var(--cloud-dim);border-radius:6px;"></td>
+            <td><input type="number" step="0.1" name="price_auto" value="{{ l.price_auto if l.price_auto is not none else '' }}" placeholder="{{ defaults.auto }}" style="width:90px;padding:6px 8px;border:1px solid var(--cloud-dim);border-radius:6px;"></td>
+            <td><input type="number" step="0.1" name="price_car" value="{{ l.price_car if l.price_car is not none else '' }}" placeholder="{{ defaults.car }}" style="width:90px;padding:6px 8px;border:1px solid var(--cloud-dim);border-radius:6px;"></td>
+            <td><button class="btn-block" style="width:auto;padding:6px 14px;font-size:.8rem;" type="submit">Save</button></td>
+            </form>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}

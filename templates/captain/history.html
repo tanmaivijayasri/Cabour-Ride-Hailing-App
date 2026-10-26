@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Ride History — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap">
+  <div class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+      <h2 style="margin:0;">Your ride history</h2>
+      <a class="btn-block outline" style="width:auto;" href="{{ url_for('captain_history_download') }}">⬇ Download CSV</a>
+    </div>
+
+    {% if rides %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr>
+          <th>Ride ID</th><th>Date</th><th>Rider</th><th>Pickup</th><th>Drop</th><th>Fare</th><th>Payment</th><th>Status</th>
+        </tr></thead>
+        <tbody>
+          {% for r in rides %}
+          <tr>
+            <td>{{ r.ride_code }}</td>
+            <td>{{ r.created_at.strftime('%d %b %Y, %I:%M %p') }}</td>
+            <td>{{ r.user.name }}</td>
+            <td>{{ r.pickup }}</td>
+            <td>{{ r.drop }}</td>
+            <td>₹{{ r.fare }}</td>
+            <td>{{ (r.payment_method or '-') | upper }}</td>
+            <td><span class="pill {{ r.status }}">{{ r.status | capitalize }}</span></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty-state">No rides yet.</div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

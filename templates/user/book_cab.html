@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}Book a Cab — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap" style="max-width:640px;">
+  <div class="panel">
+    <h2>Book a cab</h2>
+    <div class="note-box">Pickup and drop must exactly match a location approved by our admin team — start typing to see suggestions.</div>
+
+    <form method="POST" style="margin-bottom:16px;">
+      <input type="hidden" name="stage" value="send_otp">
+      <button class="btn-block outline" type="submit">Send booking OTP to my email</button>
+    </form>
+
+    <form method="POST" id="book-form">
+      <input type="hidden" name="stage" value="book">
+
+      <div class="field">
+        <label for="otp">Email OTP</label>
+        <input id="otp" type="text" name="otp" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit code" required>
+        <div class="field-hint">Required before every booking — request a fresh code above if it has expired.</div>
+      </div>
+
+      <div class="field">
+        <label for="pickup_name">Pickup point</label>
+        <input list="loc-list" id="pickup_name" name="pickup_name" placeholder="Start typing..." required>
+      </div>
+      <div class="field">
+        <label for="drop_name">Drop point</label>
+        <input list="loc-list" id="drop_name" name="drop_name" placeholder="Start typing..." required>
+      </div>
+      <datalist id="loc-list">
+        {% for l in locations %}<option value="{{ l.name }}">{% endfor %}
+      </datalist>
+
+      <div class="field">
+        <label for="vehicle_type">Vehicle type</label>
+        <select id="vehicle_type" name="vehicle_type">
+          <option value="bike">Bike</option>
+          <option value="auto">Auto</option>
+          <option value="car" selected>Car</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="guardian_email">Guardian's email (optional, for live tracking link)</label>
+        <input id="guardian_email" type="email" name="guardian_email" placeholder="family@example.com">
+      </div>
+
+      <div class="video-box">
+        <video id="cam" autoplay playsinline></video>
+        <div class="video-controls">
+          <button type="button" id="rec-start" class="rec-btn">● Start recording</button>
+          <button type="button" id="rec-stop" class="stop-btn">■ Stop &amp; upload</button>
+        </div>
+        <div class="video-status" id="rec-status">Record a short clip before booking — visible to your captain and admin.</div>
+      </div>
+      <input type="hidden" id="video_path" name="video_path">
+
+      <button class="btn-block" type="submit">Verify OTP &amp; confirm booking</button>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+  VC.setupVideoCapture({
+    kind: "ride_pre",
+    videoId: "cam", startId: "rec-start", stopId: "rec-stop",
+    statusId: "rec-status", hiddenId: "video_path"
+  });
+</script>
+{% endblock %}

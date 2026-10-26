@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}Approvals — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap">
+
+  <div class="panel">
+    <h2>Riders</h2>
+    {% if users %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Gender</th><th>Video</th><th>Status</th><th>Active</th><th>Action</th></tr></thead>
+        <tbody>
+          {% for u in users %}
+          <tr>
+            <td>{{ u.name }}</td><td>{{ u.email }}</td><td>{{ u.phone }}</td><td>{{ u.gender | capitalize if u.gender else '-' }}</td>
+            <td>{% if u.profile_video_path %}<a href="{{ url_for('static', filename=u.profile_video_path) }}" target="_blank">▶ Watch</a>{% else %}-{% endif %}</td>
+            <td><span class="pill {{ u.status }}">{{ u.status | capitalize }}</span></td>
+            <td>{% if u.removed %}<span class="pill rejected">Removed</span>{% else %}<span class="pill approved">Active</span>{% endif %}</td>
+            <td>
+              {% if u.status != 'approved' %}
+              <form method="POST" action="{{ url_for('admin_set_status', account_id=u.id, action='approve') }}" style="display:inline;"><button class="btn-block green" style="width:auto;padding:6px 12px;font-size:.8rem;" type="submit">Approve</button></form>
+              <form method="POST" action="{{ url_for('admin_set_status', account_id=u.id, action='reject') }}" style="display:inline;"><button class="btn-block coral" style="width:auto;padding:6px 12px;font-size:.8rem;" type="submit">Reject</button></form>
+              {% elif not u.removed %}
+              <form method="POST" action="{{ url_for('admin_remove_account', account_id=u.id) }}" onsubmit="return confirm('Remove {{ u.name }}\'s account? They will no longer be able to log in.');" style="display:inline;"><button class="btn-block coral" style="width:auto;padding:6px 12px;font-size:.8rem;" type="submit">Remove account</button></form>
+              {% else %}
+              <form method="POST" action="{{ url_for('admin_restore_account', account_id=u.id) }}" style="display:inline;"><button class="btn-block outline" style="width:auto;padding:6px 12px;font-size:.8rem;" type="submit">Restore</button></form>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}<div class="empty-state">No rider profiles submitted yet.</div>{% endif %}
+  </div>
+
+  <div class="panel">
+    <h2>Captains</h2>
+    {% if captains %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr><th>Name</th><th>Email</th><th>Vehicle</th><th>Gender</th><th>Video</th><th>Status</th><th>Active</th><th>Action</th></tr></thead>
+        <tbody>
+          {% for c in captains %}
+          <tr>
+            <td>{{ c.name }}</td><td>{{ c.email }}</td><td>{{ c.vehicle_type | capitalize if c.vehicle_type else '-' }} · {{ c.vehicle_number or '-' }}</td>
+            <td>{{ c.gender | capitalize if c.gender else '-' }}</td>
+            <td>{% if c.profile_video_path %}<a href="{{ url_for('static', filename=c.profile_video_path) }}" target="_blank">▶ Watch</a>{% else %}-{% endif %}</td>
+            <td><span class="pill {{ c.status }}">{{ c.status | capitalize }}</span></td>
+            <td>{% if c.removed %}<span class="pill rejected">Removed</span>{% else %}<span class="pill approved">Active</span>{% endif %}</td>
+            <td>
+              {% if c.status != 'approved' %}
+              <form method="POST" action="{{ url_for('admin_set_status', account_id=c.id, action='approve') }}" style="display:inline;"><button class="btn-block green" style="width:auto;padding:6px 12px;font-size:.8rem;" type="submit">Approve</button></form>
+              <form method="POST" action="{{ url_for('admin_set_status', account_id=c.id, action='reject') }}" style="display:inline;"><button class="btn-block coral" style="width:auto;padding:6px 12px;font-size:.8rem;" type="submit">Reject</button></form>
+              {% elif not c.removed %}
+              <form method="POST" action="{{ url_for('admin_remove_account', account_id=c.id) }}" onsubmit="return confirm('Remove {{ c.name }}\'s account? They will no longer be able to log in.');" style="display:inline;"><button class="btn-block coral" style="width:auto;padding:6px 12px;font-size:.8rem;" type="submit">Remove account</button></form>
+              {% else %}
+              <form method="POST" action="{{ url_for('admin_restore_account', account_id=c.id) }}" style="display:inline;"><button class="btn-block outline" style="width:auto;padding:6px 12px;font-size:.8rem;" type="submit">Restore</button></form>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}<div class="empty-state">No captain profiles submitted yet.</div>{% endif %}
+  </div>
+</div>
+{% endblock %}

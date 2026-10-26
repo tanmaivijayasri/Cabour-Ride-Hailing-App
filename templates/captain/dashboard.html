@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Captain Dashboard — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap">
+
+  <div class="greet-card">
+    <div>
+      <h1>Welcome back, {{ acc.name.split(' ')[0] }} 🏍️</h1>
+      <p>{{ completed }} completed ride{{ 's' if completed != 1 else '' }} · {{ acc.vehicle_type | capitalize if acc.vehicle_type else 'No vehicle set' }}</p>
+    </div>
+    <span class="status-chip {{ acc.status }}">{{ acc.status | capitalize }}</span>
+  </div>
+
+  {% if acc.status == 'pending' %}
+    <div class="note-box">Your account is awaiting admin approval before you can accept rides.</div>
+  {% elif acc.status == 'rejected' %}
+    <div class="note-box">Your account application was rejected. Please contact support.</div>
+  {% endif %}
+
+  <div class="card-grid">
+    <a class="opt-card" href="{{ url_for('captain_dashboard') }}">
+      <span class="tag gold">Overview</span>
+      <h3>Dashboard</h3>
+      <p>Your status and completed ride count.</p>
+      <span class="go">You're here →</span>
+    </a>
+
+    <a class="opt-card" href="{{ url_for('captain_rides') }}">
+      <span class="tag mint">Rides</span>
+      <h3>Ride Requests</h3>
+      <p>Accept nearby ride requests matched to your vehicle.</p>
+      <span class="go">View requests →</span>
+    </a>
+
+    <a class="opt-card" href="{{ url_for('captain_history') }}">
+      <span class="tag rose">History</span>
+      <h3>Ride History</h3>
+      <p>All your completed rides, downloadable as a spreadsheet.</p>
+      <span class="go">View history →</span>
+    </a>
+  </div>
+</div>
+{% endblock %}

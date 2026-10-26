@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Vijayawada Cabs — Book cheaper rides in Vijayawada{% endblock %}
+{% block content %}
+
+<section class="hero">
+  <div class="hero-inner">
+    <div>
+      <h1>Vijayawada's own cab platform, priced to beat Ola, Uber &amp; Rapido.</h1>
+      <p class="lead">Compare live fares across platforms, then book with us for less — with guardian tracking links and verified drivers on every ride.</p>
+      <div class="hero-cta">
+        <a class="btn-solid" href="{{ url_for('register') }}">Create free account</a>
+        <a class="btn-ghost" href="{{ url_for('login') }}">I already have an account</a>
+        <a class="btn-ghost" href="{{ url_for('download_app') }}">📲 Download Android App</a>
+      </div>
+    </div>
+
+    <div class="route-card">
+      <div class="route-row">
+        <span class="route-dot pick"></span>
+        <span class="route-label">Vijayawada Railway Station</span>
+      </div>
+      <div class="route-row">
+        <span class="route-dot drop"></span>
+        <span class="route-label">Benz Circle</span>
+        <span class="route-fare">₹96</span>
+      </div>
+      <span class="route-badge">₹18 cheaper than the next best app</span>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <div class="section-head">
+    <h2>Built for three kinds of people</h2>
+    <p>One platform, three dashboards — riders, captains and the admin team who keeps everyone safe.</p>
+  </div>
+  <div class="role-grid">
+    <div class="role-card">
+      <div class="role-icon">🧑‍💼</div>
+      <h3>Riders</h3>
+      <p>Compare fares, book a verified ride between admin-listed points, and share a live tracking link with a guardian.</p>
+    </div>
+    <div class="role-card captain">
+      <div class="role-icon">🏍️</div>
+      <h3>Captains</h3>
+      <p>Get matched to nearby ride requests, verify yourself on video, and get paid by cash or QR at the end of the trip.</p>
+    </div>
+    <div class="role-card admin">
+      <div class="role-icon">🛡️</div>
+      <h3>Admin team</h3>
+      <p>Approve every rider and captain after reviewing their verification video, and track every rupee earned.</p>
+    </div>
+  </div>
+</section>
+
+<section class="section">
+  <div class="section-head">
+    <h2>How a ride comes together</h2>
+  </div>
+  <div class="steps-strip">
+    <div class="step-pill"><div class="n">1</div>Register &amp; record a short verification video</div>
+    <div class="step-pill"><div class="n">2</div>Admin reviews and approves your account</div>
+    <div class="step-pill"><div class="n">3</div>Compare fares, then book from admin-listed pickup points</div>
+    <div class="step-pill"><div class="n">4</div>A verified captain accepts and completes your ride</div>
+  </div>
+</section>
+
+{% endblock %}

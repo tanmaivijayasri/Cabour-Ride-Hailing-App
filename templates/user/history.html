@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Ride History — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap">
+  <div class="panel">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+      <h2 style="margin:0;">Your ride history</h2>
+      <a class="btn-block outline" style="width:auto;" href="{{ url_for('user_history_download') }}">⬇ Download CSV</a>
+    </div>
+
+    {% if rides %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr>
+          <th>Ride ID</th><th>Date</th><th>Pickup</th><th>Drop</th><th>Vehicle</th><th>Fare</th><th>Status</th><th></th>
+        </tr></thead>
+        <tbody>
+          {% for r in rides %}
+          <tr>
+            <td>{{ r.ride_code }}</td>
+            <td>{{ r.created_at.strftime('%d %b %Y, %I:%M %p') }}</td>
+            <td>{{ r.pickup }}</td>
+            <td>{{ r.drop }}</td>
+            <td>{{ r.vehicle_type | capitalize }}</td>
+            <td>₹{{ r.fare }}</td>
+            <td><span class="pill {{ r.status }}">{{ r.status | capitalize }}</span></td>
+            <td>
+              {% if r.status in ['requested', 'accepted', 'ongoing', 'completed'] %}<a href="{{ url_for('user_ride_detail', ride_id=r.id) }}">Track</a>{% endif %}
+              {% if r.status == 'completed' %}· <a href="{{ url_for('feedback', ride_id=r.id) }}">Feedback</a>{% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty-state">No rides yet — your first booking will show up here.</div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,147 @@
+from datetime import datetime
+from flask_sqlalchemy import SQLAlchemy
+from werkzeug.security import generate_password_hash, check_password_hash
+import secrets
+
+db = SQLAlchemy()
+
+
+class Account(db.Model):
+    """Single accounts table for user / captain / admin, distinguished by `role`."""
+    __tablename__ = "accounts"
+
+    id = db.Column(db.Integer, primary_key=True)
+    role = db.Column(db.String(10), nullable=False)  # 'user' | 'captain' | 'admin'
+    name = db.Column(db.String(120), nullable=False)
+    email = db.Column(db.String(150), unique=True, nullable=False)
+    phone = db.Column(db.String(15), nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    gender = db.Column(db.String(10))  # male / female / other
+
+    # profile completion + admin approval workflow
+    profile_completed = db.Column(db.Boolean, default=False)
+    profile_video_path = db.Column(db.String(255))
+    status = db.Column(db.String(15), default="pending")  # pending / approved / rejected
+    removed = db.Column(db.Boolean, default=False)  # admin removed from active list; login blocked
+
+    # captain-only fields
+    vehicle_type = db.Column(db.String(10))  # bike / auto / car
+    vehicle_number = db.Column(db.String(20))
+    license_number = db.Column(db.String(30))
+
+    # Linked Provider Accounts (for personalized live fare extraction)
+    uber_token = db.Column(db.String(500))
+    uber_phone = db.Column(db.String(15))
+    ola_token = db.Column(db.String(500))
+    ola_phone = db.Column(db.String(15))
+    rapido_token = db.Column(db.String(500))
+    rapido_phone = db.Column(db.String(15))
+
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    def set_password(self, raw):
+        self.password_hash = generate_password_hash(raw)
+
+    def check_password(self, raw):
+        return check_password_hash(self.password_hash, raw)
+
+
+class AllowedLocation(db.Model):
+    """Admin controlled pickup/drop points. Booking form only accepts these."""
+    __tablename__ = "allowed_locations"
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(150), unique=True, nullable=False)
+    latitude = db.Column(db.Float, nullable=False)
+    longitude = db.Column(db.Float, nullable=False)
+
+    # Per-location fare overrides used when this point is the PICKUP.
+    # Any left null falls back to the global Config.BASE_FARE / PER_KM_RATE.
+    base_fare = db.Column(db.Float)
+    price_bike = db.Column(db.Float)
+    price_auto = db.Column(db.Float)
+    price_car = db.Column(db.Float)
+
+
+class Ride(db.Model):
+    __tablename__ = "rides"
+
+    id = db.Column(db.Integer, primary_key=True)
+    ride_code = db.Column(db.String(20), unique=True, nullable=False)
+
+    user_id = db.Column(db.Integer, db.ForeignKey("accounts.id"), nullable=False)
+    captain_id = db.Column(db.Integer, db.ForeignKey("accounts.id"))
+
+    pickup = db.Column(db.String(150), nullable=False)
+    drop = db.Column(db.String(150), nullable=False)
+    vehicle_type = db.Column(db.String(10), nullable=False)
+
+    guardian_email = db.Column(db.String(150))
+    tracking_token = db.Column(db.String(40))
+
+    pre_ride_video_path = db.Column(db.String(255))     # user's video before booking
+    captain_accept_video_path = db.Column(db.String(255))  # captain's video before accepting
+
+    # Live GPS pushed by the captain's browser. Populated once accepted,
+    # frozen (last known point) once completed, and can be hidden from the
+    # rider on request via live_visible_to_user.
+    live_lat = db.Column(db.Float)
+    live_lng = db.Column(db.Float)
+    live_updated_at = db.Column(db.DateTime)
+    live_visible_to_user = db.Column(db.Boolean, default=True)
+
+    fare = db.Column(db.Float, nullable=False)
+    payment_method = db.Column(db.String(10))  # cash / qr
+    payment_done = db.Column(db.Boolean, default=False)
+
+    status = db.Column(db.String(15), default="requested")
+    # requested -> accepted -> ongoing -> completed / cancelled
+
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    completed_at = db.Column(db.DateTime)
+
+    user = db.relationship("Account", foreign_keys=[user_id])
+    captain = db.relationship("Account", foreign_keys=[captain_id])
+
+    @staticmethod
+    def new_code():
+        return "VJA-" + secrets.token_hex(4).upper()
+
+
+# Added SavedPlace model for Easy Way feature
+class SavedPlace(db.Model):
+    __tablename__ = "saved_places"
+    id = db.Column(db.Integer, primary_key=True)
+    guardian_id = db.Column(db.Integer, db.ForeignKey('accounts.id'), nullable=False)
+    rider_id = db.Column(db.Integer, db.ForeignKey('accounts.id'), nullable=False)
+    place_name = db.Column(db.String(150), nullable=False)
+    address = db.Column(db.String(250), nullable=False)
+    latitude = db.Column(db.Float, nullable=False)
+    longitude = db.Column(db.Float, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    guardian = db.relationship('Account', foreign_keys=[guardian_id])
+    rider = db.relationship('Account', foreign_keys=[rider_id])
+
+
+class Feedback(db.Model):
+    __tablename__ = "feedback"
+
+    id = db.Column(db.Integer, primary_key=True)
+    ride_id = db.Column(db.Integer, db.ForeignKey("rides.id"), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey("accounts.id"), nullable=False)
+    rating = db.Column(db.Integer, nullable=False)
+    comments = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class OTP(db.Model):
+    __tablename__ = "otps"
+
+    id = db.Column(db.Integer, primary_key=True)
+    email = db.Column(db.String(150), nullable=False)
+    code = db.Column(db.String(6), nullable=False)
+    purpose = db.Column(db.String(30), nullable=False)  # 'feedback' etc.
+    verified = db.Column(db.Boolean, default=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)

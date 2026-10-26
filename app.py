@@ -1,0 +1,983 @@
+import os
+import csv
+import io
+from functools import wraps
+from datetime import datetime
+
+from flask import (
+    Flask, render_template, request, redirect, url_for, session,
+    flash, jsonify, send_file, abort
+)
+import requests
+
+from config import Config, BASE_DIR
+from demand_config import DEMAND_RATIO
+from models import db, Account, AllowedLocation, Ride, Feedback, OTP
+from utils import (
+    haversine_km, road_distance_km, build_price_comparison, deep_link, generate_otp,
+    send_email, new_tracking_token, is_valid_indian_phone, calc_competitor_fare
+)
+from services.live_fare_scraper import get_live_fares
+
+app = Flask(__name__)
+app.config.from_object(Config)
+db.init_app(app)
+
+VIDEO_SUBDIRS = {
+    "user_profile": "videos/users",
+    "captain_profile": "videos/captains",
+    "ride_pre": "videos/rides",
+    "captain_accept": "videos/rides",
+}
+
+
+# --------------------------------------------------------------------------
+# Bootstrap: create tables, seed admin + sample Vijayawada pickup/drop points
+# --------------------------------------------------------------------------
+def bootstrap():
+    os.makedirs(os.path.join(BASE_DIR, "instance"), exist_ok=True)
+    db.create_all()
+
+    if not Account.query.filter_by(role="admin").first():
+        admin = Account(
+            role="admin",
+            name="Platform Admin",
+            email=Config.ADMIN_EMAIL,
+            phone="9999999999",
+            status="approved",
+            profile_completed=True,
+        )
+        admin.set_password(Config.ADMIN_PASSWORD)
+        db.session.add(admin)
+
+    sample_points = [
+        ("Vijayawada Railway Station", 16.5175, 80.6220),
+        ("Benz Circle", 16.5062, 80.6480),
+        ("PVP Square Mall", 16.5064, 80.6466),
+        ("Kanaka Durga Temple", 16.5145, 80.6058),
+        ("Governorpet Bus Stand", 16.5115, 80.6280),
+        ("Pandit Nehru Bus Station (PNBS)", 16.5090, 80.6210),
+        ("Vijayawada International Airport (Gannavaram)", 16.5304, 80.7967),
+        ("SRM University AP, Andhra Pradesh", 16.4640, 80.5050),
+        ("KL University (Vaddeswaram)", 16.4420, 80.6225),
+        ("VR Siddhartha Engineering College (VRSEC)", 16.4862, 80.6934),
+        ("PB Siddhartha College of Arts & Science", 16.5028, 80.6445),
+        ("Andhra Loyola College", 16.5068, 80.6582),
+        ("VIT-AP University", 16.4975, 80.4990),
+        ("AIIMS Mangalagiri", 16.4410, 80.5780),
+        ("Mangalagiri", 16.4300, 80.5590),
+        ("Autonagar", 16.4870, 80.6760),
+        ("Poranki", 16.4740, 80.6990),
+        ("Patamata", 16.5040, 80.6390),
+        ("Currency Nagar", 16.5065, 80.6635),
+        ("Trendset Mall", 16.5035, 80.6515),
+        ("Bhavani Island / Punnami Ghat", 16.5250, 80.5880),
+        ("Gunadala Mary Matha Shrine", 16.5200, 80.6650),
+        ("Gannavaram", 16.5410, 80.8010),
+        ("Gollapudi", 16.5490, 80.5750),
+        ("Enikepadu", 16.5210, 80.7020),
+    ]
+    for name, lat, lng in sample_points:
+        if not AllowedLocation.query.filter_by(name=name).first():
+            db.session.add(AllowedLocation(name=name, latitude=lat, longitude=lng))
+
+    db.session.commit()
+
+
+with app.app_context():
+    bootstrap()
+
+
+# --------------------------------------------------------------------------
+# Auth helpers
+# --------------------------------------------------------------------------
+def login_required(role=None):
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            if "account_id" not in session:
+                flash("Please log in first.", "warning")
+                return redirect(url_for("login"))
+            if role and session.get("role") != role:
+                abort(403)
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+def current_account():
+    if "account_id" not in session:
+        return None
+    return Account.query.get(session["account_id"])
+
+
+@app.context_processor
+def inject_globals():
+    return {"current_account": current_account(), "now": datetime.utcnow()}
+
+
+# --------------------------------------------------------------------------
+# Public pages
+# --------------------------------------------------------------------------
+@app.route("/")
+def landing():
+    return render_template("landing.html")
+
+
+@app.route("/about")
+def about():
+    return render_template("about.html")
+
+
+@app.route("/contact")
+def contact():
+    return render_template("contact.html")
+
+
+@app.route("/download-app")
+def download_app():
+    apk_path = os.path.join(app.static_folder, "downloads", "cabour.apk")
+    if os.path.exists(apk_path):
+        return send_file(
+            apk_path,
+            as_attachment=True,
+            download_name="VijayawadaCabs.apk",
+            mimetype="application/vnd.android.package-archive"
+        )
+    flash("Mobile app is currently being prepared. Please check back shortly.", "info")
+    return redirect(url_for("landing"))
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        role = request.form.get("role")
+        name = request.form.get("name", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        phone = request.form.get("phone", "").strip()
+        gender = request.form.get("gender")
+        password = request.form.get("password", "")
+
+        if role not in ("user", "captain"):
+            flash("Invalid account type.", "danger")
+            return redirect(url_for("register"))
+        if not is_valid_indian_phone(phone):
+            flash("Enter a valid 10-digit Indian mobile number.", "danger")
+            return redirect(url_for("register"))
+        if Account.query.filter_by(email=email).first():
+            flash("An account with this email already exists.", "danger")
+            return redirect(url_for("register"))
+        if len(password) < 6:
+            flash("Password must be at least 6 characters.", "danger")
+            return redirect(url_for("register"))
+
+        acc = Account(role=role, name=name, email=email, phone=phone, gender=gender)
+        acc.set_password(password)
+        db.session.add(acc)
+        db.session.commit()
+
+        session["account_id"] = acc.id
+        session["role"] = role
+        flash("Account created! Please complete your profile to continue.", "success")
+        if role == "user":
+            return redirect(url_for("user_profile_setup"))
+        return redirect(url_for("captain_profile_setup"))
+
+    return render_template("register.html")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        acc = Account.query.filter_by(email=email).first()
+
+        if not acc or not acc.check_password(password):
+            flash("Incorrect email or password.", "danger")
+            return redirect(url_for("login"))
+        if acc.removed:
+            flash("This account has been removed by the admin. Contact support.", "danger")
+            return redirect(url_for("login"))
+
+        session["account_id"] = acc.id
+        session["role"] = acc.role
+
+        if acc.role == "admin":
+            return redirect(url_for("admin_dashboard"))
+
+        if not acc.profile_completed:
+            flash("Please complete your profile first.", "info")
+            return redirect(url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup"))
+
+        if acc.status == "pending":
+            flash("Your account is awaiting admin approval.", "warning")
+        elif acc.status == "rejected":
+            flash("Your account application was rejected. Contact support.", "danger")
+
+        return redirect(url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))
+
+    return render_template("login.html")
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("landing"))
+
+
+# --------------------------------------------------------------------------
+# Video upload endpoint (shared by user profile / captain profile / ride)
+# --------------------------------------------------------------------------
+@app.route("/upload-video/<kind>", methods=["POST"])
+def upload_video(kind):
+    if "account_id" not in session:
+        return jsonify({"ok": False, "error": "not logged in"}), 401
+    if kind not in VIDEO_SUBDIRS:
+        return jsonify({"ok": False, "error": "invalid kind"}), 400
+
+    blob = request.files.get("video")
+    if not blob:
+        return jsonify({"ok": False, "error": "no video received"}), 400
+
+    subdir = VIDEO_SUBDIRS[kind]
+    folder = os.path.join(app.config["UPLOAD_FOLDER"], subdir)
+    os.makedirs(folder, exist_ok=True)
+
+    filename = f"{kind}_{session['account_id']}_{int(datetime.utcnow().timestamp())}.webm"
+    path = os.path.join(folder, filename)
+    blob.save(path)
+
+    rel_path = f"uploads/{subdir}/{filename}"
+    return jsonify({"ok": True, "path": rel_path})
+
+
+# --------------------------------------------------------------------------
+# USER: profile setup
+# --------------------------------------------------------------------------
+@app.route("/user/profile-setup", methods=["GET", "POST"])
+@login_required("user")
+def user_profile_setup():
+    acc = current_account()
+    if request.method == "POST":
+        video_path = request.form.get("video_path")
+        if not video_path:
+            flash("Please record your verification video before submitting.", "danger")
+            return redirect(url_for("user_profile_setup"))
+
+        acc.name = request.form.get("name", acc.name)
+        acc.gender = request.form.get("gender", acc.gender)
+        acc.profile_video_path = video_path
+        acc.profile_completed = True
+        acc.status = "pending"
+        db.session.commit()
+
+        flash("Profile submitted! An admin will review and approve your account shortly.", "success")
+        return redirect(url_for("user_dashboard"))
+
+    return render_template("user/profile_setup.html", acc=acc)
+
+
+@app.route("/user/dashboard")
+@login_required("user")
+def user_dashboard():
+    acc = current_account()
+    ride_count = Ride.query.filter_by(user_id=acc.id, status="completed").count()
+    active_ride = Ride.query.filter(
+        Ride.user_id == acc.id, Ride.status.in_(["requested", "accepted", "ongoing"])
+    ).order_by(Ride.created_at.desc()).first()
+    return render_template("user/dashboard.html", acc=acc, ride_count=ride_count, active_ride=active_ride)
+
+
+@app.route("/user/link-accounts")
+@login_required("user")
+def user_link_accounts():
+    acc = current_account()
+    return render_template("user/link_accounts.html", acc=acc)
+
+
+@app.route("/user/link-provider/<provider>", methods=["POST"])
+@login_required("user")
+def link_provider(provider):
+    acc = current_account()
+    phone = request.form.get("phone", "").strip()
+    otp = request.form.get("otp", "").strip()
+
+    if not phone or not otp:
+        flash("Mobile number and OTP are required.", "danger")
+        return redirect(url_for("user_link_accounts"))
+
+    # In production, verify OTP with provider API or store active session token
+    # For now, simulate authenticated session generation based on OTP
+    import hashlib
+    session_token = f"sess_{provider}_{hashlib.sha256((phone + otp).encode()).hexdigest()[:24]}"
+
+    if provider == "uber":
+        acc.uber_phone = phone
+        acc.uber_token = session_token
+    elif provider == "ola":
+        acc.ola_phone = phone
+        acc.ola_token = session_token
+    elif provider == "rapido":
+        acc.rapido_phone = phone
+        acc.rapido_token = session_token
+    else:
+        flash("Invalid provider specified.", "danger")
+        return redirect(url_for("user_link_accounts"))
+
+    db.session.commit()
+    flash(f"Successfully linked your {provider.capitalize()} account ({phone})! Live fares will now be pulled using your personal account.", "success")
+    return redirect(url_for("user_link_accounts"))
+
+
+@app.route("/user/unlink-provider/<provider>", methods=["POST"])
+@login_required("user")
+def unlink_provider(provider):
+    acc = current_account()
+    if provider == "uber":
+        acc.uber_token = None
+        acc.uber_phone = None
+    elif provider == "ola":
+        acc.ola_token = None
+        acc.ola_phone = None
+    elif provider == "rapido":
+        acc.rapido_token = None
+        acc.rapido_phone = None
+
+    db.session.commit()
+    flash(f"Disconnected your {provider.capitalize()} account. Comparison will now use fallback algorithmic estimates.", "info")
+    return redirect(url_for("user_link_accounts"))
+
+
+@app.route("/user/price-compare", methods=["GET", "POST"])
+@login_required("user")
+def price_compare():
+    locations = AllowedLocation.query.order_by(AllowedLocation.name).all()
+    result = None
+
+    if request.method == "POST":
+        pickup_id = request.form.get("pickup_id", type=int)
+        drop_id = request.form.get("drop_id", type=int)
+        vehicle_type = request.form.get("vehicle_type", "car")
+
+        pickup = AllowedLocation.query.get(pickup_id)
+        drop = AllowedLocation.query.get(drop_id)
+
+        if not pickup or not drop or pickup.id == drop.id:
+            flash("Choose two different valid locations.", "danger")
+            return redirect(url_for("price_compare"))
+
+        distance, duration_min, distance_source = road_distance_km(
+            pickup.latitude, pickup.longitude,
+            drop.latitude, drop.longitude, Config,
+            pickup_name=pickup.name, drop_name=drop.name)
+        ours, competitors, demand_info = build_price_comparison(
+            distance, vehicle_type, Config,
+            pickup_location=pickup, duration_min=duration_min)
+
+        # Collect linked provider tokens for current user
+        acc = current_account()
+        user_tokens = {
+            "uber": acc.uber_token if acc else None,
+            "ola": acc.ola_token if acc else None,
+            "rapido": acc.rapido_token if acc else None
+        }
+
+        # Query live fare aggregator service with linked tokens
+        def _fallback(plat):
+            return calc_competitor_fare(distance, vehicle_type, plat, Config, duration_min=duration_min)
+
+        live_results = get_live_fares(
+            pickup.latitude, pickup.longitude,
+            drop.latitude, drop.longitude,
+            distance, duration_min, vehicle_type,
+            fallback_calc_fn=_fallback,
+            user_tokens=user_tokens
+        )
+
+        links = {p: deep_link(p, pickup.name, pickup.latitude, pickup.longitude,
+                               drop.name, drop.latitude, drop.longitude)
+                 for p in competitors}
+
+        result = {
+            "pickup": pickup.name, "drop": drop.name, "distance": distance,
+            "duration_min": duration_min,
+            "pickup_id": pickup.id, "drop_id": drop.id,
+            "distance_source": distance_source,
+            "vehicle_type": vehicle_type, "ours": ours,
+            "competitors": competitors, "demand_info": demand_info,
+            "live_fares": live_results,
+            "links": links,
+        }
+
+    return render_template("user/price_compare.html", locations=locations, result=result)
+
+
+@app.route("/api/v1/fares/compare", methods=["GET", "POST"])
+def api_fare_compare():
+    """Mobile API endpoint for Flutter/React Native app to fetch unified fares."""
+    data = request.get_json(silent=True) or request.args
+    pickup_lat = float(data.get("pickup_lat", 16.5175))
+    pickup_lng = float(data.get("pickup_lng", 80.6220))
+    drop_lat = float(data.get("drop_lat", 16.5062))
+    drop_lng = float(data.get("drop_lng", 80.6480))
+    vehicle_type = data.get("vehicle_type", "car")
+
+    distance, duration_min, dist_src = road_distance_km(
+        pickup_lat, pickup_lng, drop_lat, drop_lng, Config
+    )
+    ours, competitors, demand_info = build_price_comparison(
+        distance, vehicle_type, Config, duration_min=duration_min
+    )
+
+    def _fallback(plat):
+        return calc_competitor_fare(distance, vehicle_type, plat, Config, duration_min=duration_min)
+
+    live_results = get_live_fares(
+        pickup_lat, pickup_lng, drop_lat, drop_lng,
+        distance, duration_min, vehicle_type, fallback_calc_fn=_fallback
+    )
+
+    return jsonify({
+        "status": "success",
+        "distance_km": distance,
+        "duration_min": duration_min,
+        "vehicle_type": vehicle_type,
+        "cabour_fare": ours,
+        "competitors": live_results
+    })
+
+
+@app.route("/user/book", methods=["GET", "POST"])
+@login_required("user")
+def book_cab():
+    acc = current_account()
+    if acc.status != "approved" or acc.removed:
+        flash("Your account must be admin-approved before booking a ride.", "warning")
+        return redirect(url_for("user_dashboard"))
+
+    locations = AllowedLocation.query.order_by(AllowedLocation.name).all()
+
+    if request.method == "POST":
+        stage = request.form.get("stage", "book")
+
+        if stage == "send_otp":
+            otp = OTP(email=acc.email, code=generate_otp(), purpose="booking")
+            db.session.add(otp)
+            db.session.commit()
+            body = f"<p>Your Vijayawada Cabs booking verification code is:</p><h2>{otp.code}</h2>"
+            ok, err = send_email(Config, acc.email, "Your booking OTP", body)
+            if ok:
+                flash("OTP sent to your registered email. Enter it below to confirm your booking.", "success")
+            else:
+                flash(f"Could not send OTP ({err}). Check SMTP settings.", "danger")
+            return redirect(url_for("book_cab"))
+
+        # stage == "book" -> OTP must be verified first
+        otp_code = request.form.get("otp", "").strip()
+        pickup_name = request.form.get("pickup_name", "").strip()
+        drop_name = request.form.get("drop_name", "").strip()
+        vehicle_type = request.form.get("vehicle_type", "car")
+        guardian_email = request.form.get("guardian_email", "").strip()
+        video_path = request.form.get("video_path")
+
+        otp_row = (OTP.query.filter_by(email=acc.email, code=otp_code, purpose="booking", verified=False)
+                   .order_by(OTP.created_at.desc()).first())
+        if not otp_code or not otp_row:
+            flash("Enter the valid OTP sent to your email before booking.", "danger")
+            return redirect(url_for("book_cab"))
+
+        # Text fields, but only admin-listed place names are ever accepted -
+        # anything else (typos, made-up places) is rejected here.
+        pickup = AllowedLocation.query.filter_by(name=pickup_name).first()
+        drop = AllowedLocation.query.filter_by(name=drop_name).first()
+
+        if not pickup or not drop or pickup.id == drop.id:
+            flash("Pickup and drop must be two different locations from our admin-approved list.", "danger")
+            return redirect(url_for("book_cab"))
+        if not video_path:
+            flash("Please record your ride-start verification video.", "danger")
+            return redirect(url_for("book_cab"))
+
+        otp_row.verified = True  # consume the OTP so it can't be reused
+
+        distance, duration_min, _src = road_distance_km(
+            pickup.latitude, pickup.longitude,
+            drop.latitude, drop.longitude, Config,
+            pickup_name=pickup.name, drop_name=drop.name)
+        fare, _, _ = build_price_comparison(
+            distance, vehicle_type, Config,
+            pickup_location=pickup, duration_min=duration_min)
+
+        ride = Ride(
+            ride_code=Ride.new_code(),
+            user_id=acc.id,
+            pickup=pickup.name,
+            drop=drop.name,
+            vehicle_type=vehicle_type,
+            guardian_email=guardian_email or None,
+            tracking_token=new_tracking_token(),
+            pre_ride_video_path=video_path,
+            fare=fare,
+            status="requested",
+        )
+        db.session.add(ride)
+        db.session.commit()
+
+        if guardian_email:
+            tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
+            body = f"""
+            <p>Hello,</p>
+            <p>{acc.name} has started a cab ride booked through Vijayawada Cabs.</p>
+            <p><b>Pickup:</b> {pickup.name}<br><b>Drop:</b> {drop.name}<br>
+               <b>Ride ID:</b> {ride.ride_code}</p>
+            <p>Track the ride live here: <a href="{tracking_url}">{tracking_url}</a></p>
+            """
+            ok, err = send_email(Config, guardian_email, "Live tracking link for a Vijayawada Cabs ride", body)
+            if not ok:
+                flash(f"Ride booked, but the guardian email could not be sent ({err}). "
+                      f"Check the SMTP settings in config.py.", "warning")
+
+        flash(f"Ride booked! Your ride ID is {ride.ride_code}. Waiting for a captain to accept.", "success")
+        return redirect(url_for("user_dashboard"))
+
+    return render_template("user/book_cab.html", locations=locations)
+
+
+@app.route("/track/<token>")
+def track_ride(token):
+    ride = Ride.query.filter_by(tracking_token=token).first_or_404()
+    return render_template("user/track.html", ride=ride)
+
+
+def _live_payload(ride):
+    show = ride.live_visible_to_user and ride.status in ("accepted", "ongoing", "completed")
+    if not show or ride.live_lat is None:
+        return {"visible": False}
+    return {
+        "visible": True,
+        "lat": ride.live_lat,
+        "lng": ride.live_lng,
+        "updated_at": ride.live_updated_at.strftime("%H:%M:%S") if ride.live_updated_at else None,
+        "status": ride.status,
+    }
+
+
+@app.route("/track/<token>/live")
+def track_ride_live(token):
+    ride = Ride.query.filter_by(tracking_token=token).first_or_404()
+    return jsonify(_live_payload(ride))
+
+
+@app.route("/user/rides/<int:ride_id>/live")
+@login_required("user")
+def user_ride_live(ride_id):
+    acc = current_account()
+    ride = Ride.query.filter_by(id=ride_id, user_id=acc.id).first_or_404()
+    return jsonify(_live_payload(ride))
+
+
+@app.route("/user/rides/<int:ride_id>")
+@login_required("user")
+def user_ride_detail(ride_id):
+    acc = current_account()
+    ride = Ride.query.filter_by(id=ride_id, user_id=acc.id).first_or_404()
+    pickup_loc = AllowedLocation.query.filter_by(name=ride.pickup).first()
+    return render_template("user/ride_live.html", ride=ride, pickup_loc=pickup_loc)
+
+
+@app.route("/user/rides/<int:ride_id>/hide-location", methods=["POST"])
+@login_required("user")
+def user_hide_live_location(ride_id):
+    """Lets the rider turn off their own visibility into the (now frozen)
+    live location after the ride is completed."""
+    acc = current_account()
+    ride = Ride.query.filter_by(id=ride_id, user_id=acc.id).first_or_404()
+    if ride.status != "completed":
+        flash("Live location can only be turned off after the ride is completed.", "warning")
+        return redirect(url_for("user_history"))
+    ride.live_visible_to_user = False
+    db.session.commit()
+    flash("Live location for this ride has been hidden.", "success")
+    return redirect(url_for("user_history"))
+
+
+@app.route("/user/history")
+@login_required("user")
+def user_history():
+    acc = current_account()
+    rides = Ride.query.filter_by(user_id=acc.id).order_by(Ride.created_at.desc()).all()
+    return render_template("user/history.html", rides=rides)
+
+
+@app.route("/user/history/download")
+@login_required("user")
+def user_history_download():
+    acc = current_account()
+    rides = Ride.query.filter_by(user_id=acc.id).order_by(Ride.created_at.desc()).all()
+    return _rides_to_csv(rides, f"my_ride_history_{acc.id}.csv")
+
+
+@app.route("/user/feedback/<int:ride_id>", methods=["GET", "POST"])
+@login_required("user")
+def feedback(ride_id):
+    acc = current_account()
+    ride = Ride.query.filter_by(id=ride_id, user_id=acc.id).first_or_404()
+
+    if request.method == "POST":
+        rating = request.form.get("rating", type=int)
+        comments = request.form.get("comments", "")
+
+        fb = Feedback(ride_id=ride.id, user_id=acc.id, rating=rating, comments=comments)
+        db.session.add(fb)
+        db.session.commit()
+        flash("Thanks! Your feedback has been recorded.", "success")
+        return redirect(url_for("user_history"))
+
+    return render_template("user/feedback.html", ride=ride)
+
+
+# --------------------------------------------------------------------------
+# CAPTAIN
+# --------------------------------------------------------------------------
+@app.route("/captain/profile-setup", methods=["GET", "POST"])
+@login_required("captain")
+def captain_profile_setup():
+    acc = current_account()
+    if request.method == "POST":
+        video_path = request.form.get("video_path")
+        if not video_path:
+            flash("Please record your verification video before submitting.", "danger")
+            return redirect(url_for("captain_profile_setup"))
+
+        acc.name = request.form.get("name", acc.name)
+        acc.gender = request.form.get("gender", acc.gender)
+        acc.vehicle_type = request.form.get("vehicle_type")
+        acc.vehicle_number = request.form.get("vehicle_number")
+        acc.license_number = request.form.get("license_number")
+        acc.profile_video_path = video_path
+        acc.profile_completed = True
+        acc.status = "pending"
+        db.session.commit()
+
+        flash("Profile submitted! An admin will review and approve your account shortly.", "success")
+        return redirect(url_for("captain_dashboard"))
+
+    return render_template("captain/profile_setup.html", acc=acc)
+
+
+@app.route("/captain/dashboard")
+@login_required("captain")
+def captain_dashboard():
+    acc = current_account()
+    completed = Ride.query.filter_by(captain_id=acc.id, status="completed").count()
+    return render_template("captain/dashboard.html", acc=acc, completed=completed)
+
+
+@app.route("/captain/rides")
+@login_required("captain")
+def captain_rides():
+    acc = current_account()
+    if acc.status != "approved" or acc.removed:
+        flash("Your account must be admin-approved before accepting rides.", "warning")
+        return redirect(url_for("captain_dashboard"))
+
+    query = Ride.query.filter_by(status="requested", vehicle_type=acc.vehicle_type)
+
+    # Gender-based matching only applies to bikes.
+    if acc.vehicle_type == "bike":
+        query = query.join(Account, Ride.user_id == Account.id).filter(Account.gender == acc.gender)
+
+    open_rides = query.order_by(Ride.created_at.asc()).all()
+
+    my_active = Ride.query.filter(
+        Ride.captain_id == acc.id, Ride.status.in_(["accepted", "ongoing"])
+    ).first()
+
+    active_pickup_loc = None
+    if my_active:
+        active_pickup_loc = AllowedLocation.query.filter_by(name=my_active.pickup).first()
+
+    return render_template("captain/ride_request.html", rides=open_rides, my_active=my_active,
+                            active_pickup_loc=active_pickup_loc, acc=acc)
+
+
+@app.route("/captain/rides/<int:ride_id>/accept", methods=["POST"])
+@login_required("captain")
+def captain_accept_ride(ride_id):
+    acc = current_account()
+    ride = Ride.query.get_or_404(ride_id)
+    video_path = request.form.get("video_path")
+
+    if ride.status != "requested":
+        flash("This ride is no longer available.", "warning")
+        return redirect(url_for("captain_rides"))
+    if not video_path:
+        flash("Please record your verification video before accepting.", "danger")
+        return redirect(url_for("captain_rides"))
+    if acc.vehicle_type == "bike" and ride.user.gender != acc.gender:
+        flash("This ride is reserved for a captain matching the rider's gender.", "danger")
+        return redirect(url_for("captain_rides"))
+
+    ride.captain_id = acc.id
+    ride.captain_accept_video_path = video_path
+    ride.status = "accepted"
+    # seed the live point at the pickup location so the tracking page has
+    # something to show immediately; the captain's browser then overwrites
+    # this continuously via /captain/rides/<id>/live
+    pickup_loc = AllowedLocation.query.filter_by(name=ride.pickup).first()
+    if pickup_loc:
+        ride.live_lat, ride.live_lng = pickup_loc.latitude, pickup_loc.longitude
+        ride.live_updated_at = datetime.utcnow()
+    db.session.commit()
+
+    flash(f"Ride {ride.ride_code} accepted!", "success")
+    return redirect(url_for("captain_rides"))
+
+
+@app.route("/captain/rides/<int:ride_id>/start", methods=["POST"])
+@login_required("captain")
+def captain_start_ride(ride_id):
+    acc = current_account()
+    ride = Ride.query.filter_by(id=ride_id, captain_id=acc.id).first_or_404()
+    ride.status = "ongoing"
+    db.session.commit()
+    return redirect(url_for("captain_rides"))
+
+
+@app.route("/captain/rides/<int:ride_id>/live", methods=["POST"])
+@login_required("captain")
+def captain_push_live_location(ride_id):
+    """Captain's browser calls this repeatedly (via geolocation.watchPosition)
+    while a ride is accepted/ongoing, to keep the live tracking point fresh."""
+    acc = current_account()
+    ride = Ride.query.filter_by(id=ride_id, captain_id=acc.id).first_or_404()
+    if ride.status not in ("accepted", "ongoing"):
+        return jsonify({"ok": False, "error": "ride not active"}), 400
+
+    lat = request.json.get("lat")
+    lng = request.json.get("lng")
+    if lat is None or lng is None:
+        return jsonify({"ok": False, "error": "lat/lng required"}), 400
+
+    ride.live_lat = float(lat)
+    ride.live_lng = float(lng)
+    ride.live_updated_at = datetime.utcnow()
+    db.session.commit()
+    return jsonify({"ok": True})
+
+
+@app.route("/captain/rides/<int:ride_id>/complete", methods=["POST"])
+@login_required("captain")
+def captain_complete_ride(ride_id):
+    acc = current_account()
+    ride = Ride.query.filter_by(id=ride_id, captain_id=acc.id).first_or_404()
+    ride.payment_method = request.form.get("payment_method", "cash")
+    ride.payment_done = True
+    ride.status = "completed"
+    ride.completed_at = datetime.utcnow()
+    db.session.commit()
+    flash(f"Ride {ride.ride_code} completed. Payment marked as {ride.payment_method.upper()}.", "success")
+    return redirect(url_for("captain_dashboard"))
+
+
+@app.route("/captain/history")
+@login_required("captain")
+def captain_history():
+    acc = current_account()
+    rides = Ride.query.filter_by(captain_id=acc.id).order_by(Ride.created_at.desc()).all()
+    return render_template("captain/history.html", rides=rides)
+
+
+@app.route("/captain/history/download")
+@login_required("captain")
+def captain_history_download():
+    acc = current_account()
+    rides = Ride.query.filter_by(captain_id=acc.id).order_by(Ride.created_at.desc()).all()
+    return _rides_to_csv(rides, f"my_captain_history_{acc.id}.csv")
+
+
+# --------------------------------------------------------------------------
+# ADMIN
+# --------------------------------------------------------------------------
+@app.route("/admin/dashboard")
+@login_required("admin")
+def admin_dashboard():
+    total_rides = Ride.query.count()
+    completed_rides = Ride.query.filter_by(status="completed").count()
+    today = datetime.utcnow().date()
+    rides_today = Ride.query.filter(
+        db.func.date(Ride.created_at) == str(today), Ride.status == "completed"
+    ).count()
+    revenue_total = db.session.query(db.func.coalesce(db.func.sum(Ride.fare), 0)).filter(
+        Ride.status == "completed"
+    ).scalar()
+
+    pending_users = Account.query.filter_by(role="user", status="pending", profile_completed=True).count()
+    pending_captains = Account.query.filter_by(role="captain", status="pending", profile_completed=True).count()
+
+    return render_template(
+        "admin/dashboard.html",
+        total_rides=total_rides, completed_rides=completed_rides,
+        rides_today=rides_today, revenue_total=round(revenue_total, 2),
+        pending_users=pending_users, pending_captains=pending_captains,
+    )
+
+
+@app.route("/admin/approvals")
+@login_required("admin")
+def admin_approvals():
+    users = Account.query.filter_by(role="user", profile_completed=True).order_by(Account.created_at.desc()).all()
+    captains = Account.query.filter_by(role="captain", profile_completed=True).order_by(Account.created_at.desc()).all()
+    return render_template("admin/approvals.html", users=users, captains=captains)
+
+
+@app.route("/admin/accounts/<int:account_id>/restore", methods=["POST"])
+@login_required("admin")
+def admin_restore_account(account_id):
+    """Undo an accidental removal — flips `removed` back off."""
+    acc = Account.query.get_or_404(account_id)
+    acc.removed = False
+    db.session.commit()
+    flash(f"{acc.name}'s account was restored.", "success")
+    return redirect(url_for("admin_approvals"))
+
+
+@app.route("/admin/approvals/<int:account_id>/<action>", methods=["POST"])
+@login_required("admin")
+def admin_set_status(account_id, action):
+    acc = Account.query.get_or_404(account_id)
+    if action not in ("approve", "reject"):
+        abort(400)
+    acc.status = "approved" if action == "approve" else "rejected"
+    db.session.commit()
+    flash(f"{acc.name}'s account was {acc.status}.", "success")
+    return redirect(url_for("admin_approvals"))
+
+
+@app.route("/admin/accounts/<int:account_id>/remove", methods=["POST"])
+@login_required("admin")
+def admin_remove_account(account_id):
+    """Removes an approved user/captain from the active list. Ride history
+    is kept intact (foreign keys aren't touched) — the account is just
+    flagged removed and can no longer log in or be matched to new rides."""
+    acc = Account.query.get_or_404(account_id)
+    if acc.role not in ("user", "captain"):
+        abort(400)
+    if acc.status != "approved":
+        flash("Only approved accounts can be removed this way.", "warning")
+        return redirect(url_for("admin_approvals"))
+
+    acc.removed = True
+    db.session.commit()
+    flash(f"{acc.name}'s account has been removed. Their ride history is kept.", "success")
+    return redirect(url_for("admin_approvals"))
+
+
+@app.route("/admin/rides")
+@login_required("admin")
+def admin_rides():
+    rides = Ride.query.order_by(Ride.created_at.desc()).all()
+    return render_template("admin/rides.html", rides=rides)
+
+
+@app.route("/admin/rides/download")
+@login_required("admin")
+def admin_rides_download():
+    rides = Ride.query.order_by(Ride.created_at.desc()).all()
+    return _rides_to_csv(rides, "all_rides_history.csv")
+
+
+@app.route("/admin/locations", methods=["GET", "POST"])
+@login_required("admin")
+def admin_locations():
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        lat = request.form.get("latitude", type=float)
+        lng = request.form.get("longitude", type=float)
+        price_bike = request.form.get("price_bike", type=float)
+        price_auto = request.form.get("price_auto", type=float)
+        price_car = request.form.get("price_car", type=float)
+        if name and lat is not None and lng is not None:
+            db.session.add(AllowedLocation(
+                name=name, latitude=lat, longitude=lng,
+                price_bike=price_bike, price_auto=price_auto, price_car=price_car,
+            ))
+            db.session.commit()
+            flash("Pickup/drop point added.", "success")
+        return redirect(url_for("admin_locations"))
+
+    locations = AllowedLocation.query.order_by(AllowedLocation.name).all()
+    return render_template("admin/locations.html", locations=locations, defaults=Config.PER_KM_RATE)
+
+
+@app.route("/admin/locations/<int:location_id>/price", methods=["POST"])
+@login_required("admin")
+def admin_update_location_price(location_id):
+    loc = AllowedLocation.query.get_or_404(location_id)
+    loc.price_bike = request.form.get("price_bike", type=float)
+    loc.price_auto = request.form.get("price_auto", type=float)
+    loc.price_car = request.form.get("price_car", type=float)
+    db.session.commit()
+    flash(f"Per-km rates updated for {loc.name}.", "success")
+    return redirect(url_for("admin_locations"))
+
+
+def _rides_to_csv(rides, filename):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["Ride ID", "Date", "User", "Captain", "Pickup", "Drop",
+                      "Vehicle", "Fare (INR)", "Payment", "Status"])
+    for r in rides:
+        writer.writerow([
+            r.ride_code, r.created_at.strftime("%Y-%m-%d %H:%M"),
+            r.user.name if r.user else "", r.captain.name if r.captain else "-",
+            r.pickup, r.drop, r.vehicle_type, r.fare,
+            (r.payment_method or "-").upper(), r.status,
+        ])
+    mem = io.BytesIO(buf.getvalue().encode("utf-8"))
+    return send_file(mem, mimetype="text/csv", as_attachment=True, download_name=filename)
+
+
+# --------------------------------------------------------------------------
+# Chatbot (Ollama / llama3.2, running locally)
+# --------------------------------------------------------------------------
+SYSTEM_PROMPT = (
+    "You are the in-app help assistant for 'Vijayawada Cabs', a cab-booking web app "
+    "for Vijayawada, Andhra Pradesh, India. Help users, captains (drivers) and admins "
+    "with how to register, complete profile verification, get approved, book rides, "
+    "compare prices with Ola/Uber/Rapido, and understand the app. Keep answers short, "
+    "friendly and in simple English."
+)
+
+
+@app.route("/chat", methods=["POST"])
+def chat():
+    message = request.json.get("message", "").strip()
+    if not message:
+        return jsonify({"reply": "Please type a question."})
+
+    try:
+        resp = requests.post(
+            Config.OLLAMA_URL,
+            json={
+                "model": Config.OLLAMA_MODEL,
+                "prompt": f"{SYSTEM_PROMPT}\n\nUser: {message}\nAssistant:",
+                "stream": False,
+            },
+            timeout=30,
+        )
+        resp.raise_for_status()
+        reply = resp.json().get("response", "").strip()
+        return jsonify({"reply": reply or "Sorry, I couldn't come up with a reply."})
+    except requests.exceptions.ConnectionError:
+        return jsonify({
+            "reply": "The help assistant is offline right now. Make sure Ollama is running "
+                     "locally with `ollama run llama3.2` and try again."
+        })
+    except Exception as exc:
+        return jsonify({"reply": f"The help assistant hit an error: {exc}"})
+
+
+if __name__ == "__main__":
+    app.run(debug=True, host="0.0.0.0", port=5000)

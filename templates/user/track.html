@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Live tracking — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap" style="max-width:560px;">
+  <div class="panel">
+    <h2>Ride {{ ride.ride_code }}</h2>
+    <p><b>Rider:</b> {{ ride.user.name }}<br>
+       <b>Pickup:</b> {{ ride.pickup }}<br>
+       <b>Drop:</b> {{ ride.drop }}<br>
+       <b>Status:</b> <span class="pill {{ ride.status }}">{{ ride.status | capitalize }}</span></p>
+
+    {% if ride.captain %}
+    <div class="contact-row">
+      <div class="avatar">{{ ride.captain.name[0] | upper }}</div>
+      <div>
+        <div style="font-weight:700;">{{ ride.captain.name }}</div>
+        <div style="font-size:.82rem;color:var(--ink-soft);">{{ ride.captain.vehicle_type | capitalize }} · {{ ride.captain.vehicle_number }}</div>
+      </div>
+      <a class="call-btn" href="tel:{{ ride.captain.phone }}">📞 {{ ride.captain.phone }}</a>
+    </div>
+
+    <h3 style="margin-bottom:8px;">Live location</h3>
+    <div class="map-box"><iframe id="live-frame" loading="lazy"></iframe></div>
+    <div class="map-status" id="live-status">Waiting for the first location update...</div>
+    <a class="map-open-link" id="live-link" href="#" target="_blank" rel="noopener">Open in OpenStreetMap →</a>
+    {% else %}
+    <p>Waiting for a captain to accept this ride. The live map will appear here once accepted.</p>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+{% if ride.captain %}
+<script>
+  VC.pollLiveLocation({
+    url: "{{ url_for('track_ride_live', token=ride.tracking_token) }}",
+    frameId: "live-frame", linkId: "live-link", statusId: "live-status",
+    intervalMs: 6000, keepPollingAfterComplete: false
+  });
+</script>
+{% endif %}
+{% endblock %}

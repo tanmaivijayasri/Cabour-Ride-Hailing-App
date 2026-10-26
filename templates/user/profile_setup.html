@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Complete your profile{% endblock %}
+{% block content %}
+<div class="dash-wrap" style="max-width:640px;">
+  <div class="panel">
+    <h2>Complete your rider profile</h2>
+    <p>Fill in your details and record a short verification video. An admin will review it before you can book rides.</p>
+
+    <form method="POST" id="profile-form">
+      <div class="field">
+        <label for="name">Full name</label>
+        <input id="name" type="text" name="name" value="{{ acc.name }}" required>
+      </div>
+      <div class="field">
+        <label for="gender">Gender</label>
+        <select id="gender" name="gender" required>
+          <option value="male" {% if acc.gender=='male' %}selected{% endif %}>Male</option>
+          <option value="female" {% if acc.gender=='female' %}selected{% endif %}>Female</option>
+          <option value="other" {% if acc.gender=='other' %}selected{% endif %}>Other</option>
+        </select>
+      </div>
+
+      <div class="video-box">
+        <video id="cam" autoplay playsinline></video>
+        <div class="video-controls">
+          <button type="button" id="rec-start" class="rec-btn" data-role="rec-start">● Start recording</button>
+          <button type="button" id="rec-stop" class="stop-btn">■ Stop &amp; upload</button>
+        </div>
+        <div class="video-status" id="rec-status">Record 5–10 seconds saying your name clearly.</div>
+      </div>
+
+      <input type="hidden" id="video_path" name="video_path">
+      <button class="btn-block" type="submit">Submit for admin approval</button>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+  VC.setupVideoCapture({
+    kind: "user_profile",
+    videoId: "cam", startId: "rec-start", stopId: "rec-stop",
+    statusId: "rec-status", hiddenId: "video_path"
+  });
+</script>
+{% endblock %}

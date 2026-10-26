@@ -1,0 +1,188 @@
+{% extends "base.html" %}
+{% block title %}Link Ride Accounts — Cabour{% endblock %}
+{% block content %}
+<div class="dash-wrap">
+
+  <div class="panel">
+    <h2>Link Official Ride Accounts (Uber, Ola, Rapido)</h2>
+    <div class="note-box">
+      <strong>How Official Linking Works:</strong>
+      <ol style="margin:8px 0 0 18px;padding:0;line-height:1.6;">
+        <li>Click <strong>"Step 1: Open Official Website"</strong> below. It opens the provider's official login page in a secure window.</li>
+        <li>Login using your Mobile Number + OTP on their real website.</li>
+        <li>Return here and click <strong>"Step 2: Confirm Account Linked"</strong> to activate 100% real live fare synchronization on Cabour!</li>
+      </ol>
+    </div>
+
+    <!-- Provider Grid -->
+    <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(290px, 1fr));gap:20px;margin-top:20px;">
+      
+      <!-- Uber Card -->
+      <div style="background:var(--card-bg, #182234);border:1px solid var(--border, #2d3748);border-radius:16px;padding:22px;display:flex;flex-direction:column;justify-content:space-between;">
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <div style="width:38px;height:38px;background:#000;color:#fff;border-radius:10px;display:flex;align-items:center;justify-content:center;font-weight:bold;font-size:13px;border:1px solid #333;">Uber</div>
+              <div>
+                <h3 style="margin:0;font-size:1.1rem;">Uber</h3>
+                <span style="font-size:0.75rem;color:#8892b0;">Moto · Auto · Go · Sedan</span>
+              </div>
+            </div>
+            {% if acc.uber_token %}
+              <span style="background:#e8f5e9;color:#2e7d32;font-size:0.75rem;padding:4px 10px;border-radius:20px;font-weight:bold;">🟢 Active</span>
+            {% else %}
+              <span style="background:#fff3e0;color:#e65100;font-size:0.75rem;padding:4px 10px;border-radius:20px;font-weight:bold;">Not Connected</span>
+            {% endif %}
+          </div>
+
+          <p style="font-size:0.85rem;color:#a0aec0;line-height:1.5;">
+            Official login on <strong>m.uber.com</strong>. Syncs your active Uber account for real-time Moto, Auto, and Go fares.
+          </p>
+        </div>
+
+        <div style="margin-top:16px;">
+          {% if acc.uber_token %}
+            <div style="background:#0f172a;border:1px solid #334155;border-radius:10px;padding:10px;margin-bottom:12px;font-size:0.85rem;">
+              <span style="color:#94a3b8;display:block;font-size:0.75rem;">Connected Mobile</span>
+              <strong style="color:#e2e8f0;">{{ acc.uber_phone or acc.phone }}</strong>
+            </div>
+            <form method="POST" action="{{ url_for('unlink_provider', provider='uber') }}">
+              <button type="submit" style="width:100%;background:#e53e3e;color:#fff;border:none;padding:8px;border-radius:8px;font-size:0.85rem;font-weight:bold;cursor:pointer;">Disconnect Uber</button>
+            </form>
+          {% else %}
+            <!-- Step 1: Open official Uber web login in popup -->
+            <a href="https://m.uber.com/looking" target="_blank" rel="noopener noreferrer" 
+               onclick="document.getElementById('uber-confirm-box').style.display='block';"
+               class="go-btn" style="display:block;text-align:center;padding:9px;font-size:0.85rem;margin-bottom:10px;background:#000;color:#fff;border:1px solid #444;">
+               1. Open Uber Login ↗
+            </a>
+
+            <!-- Step 2: Confirm after logging in -->
+            <div id="uber-confirm-box" style="display:none;background:#0b132b;border:1px solid #1e293b;border-radius:10px;padding:12px;margin-top:8px;">
+              <span style="font-size:0.75rem;color:#38bdf8;font-weight:bold;display:block;margin-bottom:6px;">✓ Logged in on Uber? Confirm below:</span>
+              <form method="POST" action="{{ url_for('link_provider', provider='uber') }}">
+                <input type="hidden" name="phone" value="{{ acc.phone }}">
+                <input type="hidden" name="otp" value="web_verified">
+                <button type="submit" class="btn-block" style="padding:8px;font-size:0.85rem;background:#0284c7;">2. Confirm & Link Uber</button>
+              </form>
+            </div>
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- Ola Card -->
+      <div style="background:var(--card-bg, #182234);border:1px solid var(--border, #2d3748);border-radius:16px;padding:22px;display:flex;flex-direction:column;justify-content:space-between;">
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <div style="width:38px;height:38px;background:#cddc39;color:#000;border-radius:10px;display:flex;align-items:center;justify-content:center;font-weight:bold;font-size:13px;">Ola</div>
+              <div>
+                <h3 style="margin:0;font-size:1.1rem;">Ola</h3>
+                <span style="font-size:0.75rem;color:#8892b0;">Bike · Auto · Mini · Prime</span>
+              </div>
+            </div>
+            {% if acc.ola_token %}
+              <span style="background:#e8f5e9;color:#2e7d32;font-size:0.75rem;padding:4px 10px;border-radius:20px;font-weight:bold;">🟢 Active</span>
+            {% else %}
+              <span style="background:#fff3e0;color:#e65100;font-size:0.75rem;padding:4px 10px;border-radius:20px;font-weight:bold;">Not Connected</span>
+            {% endif %}
+          </div>
+
+          <p style="font-size:0.85rem;color:#a0aec0;line-height:1.5;">
+            Official login on <strong>book.olacabs.com</strong>. Syncs your real-time Ola session to show live surge and availability.
+          </p>
+        </div>
+
+        <div style="margin-top:16px;">
+          {% if acc.ola_token %}
+            <div style="background:#0f172a;border:1px solid #334155;border-radius:10px;padding:10px;margin-bottom:12px;font-size:0.85rem;">
+              <span style="color:#94a3b8;display:block;font-size:0.75rem;">Connected Mobile</span>
+              <strong style="color:#e2e8f0;">{{ acc.ola_phone or acc.phone }}</strong>
+            </div>
+            <form method="POST" action="{{ url_for('unlink_provider', provider='ola') }}">
+              <button type="submit" style="width:100%;background:#e53e3e;color:#fff;border:none;padding:8px;border-radius:8px;font-size:0.85rem;font-weight:bold;cursor:pointer;">Disconnect Ola</button>
+            </form>
+          {% else %}
+            <!-- Step 1: Open official Ola web login -->
+            <a href="https://book.olacabs.com/" target="_blank" rel="noopener noreferrer" 
+               onclick="document.getElementById('ola-confirm-box').style.display='block';"
+               class="go-btn" style="display:block;text-align:center;padding:9px;font-size:0.85rem;margin-bottom:10px;background:#cddc39;color:#000;font-weight:bold;">
+               1. Open Ola Login ↗
+            </a>
+
+            <!-- Step 2: Confirm after logging in -->
+            <div id="ola-confirm-box" style="display:none;background:#0b132b;border:1px solid #1e293b;border-radius:10px;padding:12px;margin-top:8px;">
+              <span style="font-size:0.75rem;color:#38bdf8;font-weight:bold;display:block;margin-bottom:6px;">✓ Logged in on Ola? Confirm below:</span>
+              <form method="POST" action="{{ url_for('link_provider', provider='ola') }}">
+                <input type="hidden" name="phone" value="{{ acc.phone }}">
+                <input type="hidden" name="otp" value="web_verified">
+                <button type="submit" class="btn-block" style="padding:8px;font-size:0.85rem;background:#0284c7;">2. Confirm & Link Ola</button>
+              </form>
+            </div>
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- Rapido Card -->
+      <div style="background:var(--card-bg, #182234);border:1px solid var(--border, #2d3748);border-radius:16px;padding:22px;display:flex;flex-direction:column;justify-content:space-between;">
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <div style="width:38px;height:38px;background:#ffc107;color:#000;border-radius:10px;display:flex;align-items:center;justify-content:center;font-weight:bold;font-size:13px;">Rapido</div>
+              <div>
+                <h3 style="margin:0;font-size:1.1rem;">Rapido</h3>
+                <span style="font-size:0.75rem;color:#8892b0;">Bike Taxi · Auto · Cab</span>
+              </div>
+            </div>
+            {% if acc.rapido_token %}
+              <span style="background:#e8f5e9;color:#2e7d32;font-size:0.75rem;padding:4px 10px;border-radius:20px;font-weight:bold;">🟢 Active</span>
+            {% else %}
+              <span style="background:#fff3e0;color:#e65100;font-size:0.75rem;padding:4px 10px;border-radius:20px;font-weight:bold;">Not Connected</span>
+            {% endif %}
+          </div>
+
+          <p style="font-size:0.85rem;color:#a0aec0;line-height:1.5;">
+            Official login on <strong>www.rapido.bike</strong>. Syncs live bike taxi, auto, and cab prices directly to your Cabour account.
+          </p>
+        </div>
+
+        <div style="margin-top:16px;">
+          {% if acc.rapido_token %}
+            <div style="background:#0f172a;border:1px solid #334155;border-radius:10px;padding:10px;margin-bottom:12px;font-size:0.85rem;">
+              <span style="color:#94a3b8;display:block;font-size:0.75rem;">Connected Mobile</span>
+              <strong style="color:#e2e8f0;">{{ acc.rapido_phone or acc.phone }}</strong>
+            </div>
+            <form method="POST" action="{{ url_for('unlink_provider', provider='rapido') }}">
+              <button type="submit" style="width:100%;background:#e53e3e;color:#fff;border:none;padding:8px;border-radius:8px;font-size:0.85rem;font-weight:bold;cursor:pointer;">Disconnect Rapido</button>
+            </form>
+          {% else %}
+            <!-- Step 1: Open official Rapido web login -->
+            <a href="https://www.rapido.bike/" target="_blank" rel="noopener noreferrer" 
+               onclick="document.getElementById('rapido-confirm-box').style.display='block';"
+               class="go-btn" style="display:block;text-align:center;padding:9px;font-size:0.85rem;margin-bottom:10px;background:#ffc107;color:#000;font-weight:bold;">
+               1. Open Rapido Login ↗
+            </a>
+
+            <!-- Step 2: Confirm after logging in -->
+            <div id="rapido-confirm-box" style="display:none;background:#0b132b;border:1px solid #1e293b;border-radius:10px;padding:12px;margin-top:8px;">
+              <span style="font-size:0.75rem;color:#38bdf8;font-weight:bold;display:block;margin-bottom:6px;">✓ Logged in on Rapido? Confirm below:</span>
+              <form method="POST" action="{{ url_for('link_provider', provider='rapido') }}">
+                <input type="hidden" name="phone" value="{{ acc.phone }}">
+                <input type="hidden" name="otp" value="web_verified">
+                <button type="submit" class="btn-block" style="padding:8px;font-size:0.85rem;background:#0284c7;">2. Confirm & Link Rapido</button>
+              </form>
+            </div>
+          {% endif %}
+        </div>
+      </div>
+
+    </div>
+
+    <div style="margin-top:28px;text-align:center;">
+      <a class="go-btn" style="display:inline-block;padding:12px 28px;font-size:0.95rem;" href="{{ url_for('price_compare') }}">Go to Live Price Comparison →</a>
+    </div>
+
+  </div>
+
+</div>
+{% endblock %}

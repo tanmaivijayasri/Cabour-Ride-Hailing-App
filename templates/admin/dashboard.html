@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Admin Dashboard — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap">
+
+  <div class="greet-card">
+    <div>
+      <h1>Welcome back, Admin 🛡️</h1>
+      <p>{{ pending_users + pending_captains }} account{{ 's' if (pending_users+pending_captains) != 1 else '' }} waiting for review.</p>
+    </div>
+  </div>
+
+  <div class="stat-strip">
+    <div class="stat-box"><div class="num">{{ total_rides }}</div><div class="lbl">Total rides</div></div>
+    <div class="stat-box"><div class="num">{{ completed_rides }}</div><div class="lbl">Completed rides</div></div>
+    <div class="stat-box"><div class="num">{{ rides_today }}</div><div class="lbl">Completed today</div></div>
+    <div class="stat-box"><div class="num">₹{{ revenue_total }}</div><div class="lbl">Total revenue</div></div>
+    <div class="stat-box"><div class="num">{{ pending_users }}</div><div class="lbl">Riders pending</div></div>
+    <div class="stat-box"><div class="num">{{ pending_captains }}</div><div class="lbl">Captains pending</div></div>
+  </div>
+
+  <div class="card-grid">
+    <a class="opt-card" href="{{ url_for('admin_approvals') }}">
+      <span class="tag gold">Review</span>
+      <h3>Approvals</h3>
+      <p>Watch verification videos and approve or reject riders &amp; captains.</p>
+      <span class="go">Review accounts →</span>
+    </a>
+    <a class="opt-card" href="{{ url_for('admin_rides') }}">
+      <span class="tag mint">Rides</span>
+      <h3>All Rides</h3>
+      <p>Every ride ID, fare and status across the platform.</p>
+      <span class="go">View rides →</span>
+    </a>
+    <a class="opt-card" href="{{ url_for('admin_locations') }}">
+      <span class="tag rose">Locations</span>
+      <h3>Pickup/Drop Points</h3>
+      <p>Manage the fixed locations riders can book between.</p>
+      <span class="go">Manage locations →</span>
+    </a>
+  </div>
+</div>
+{% endblock %}
