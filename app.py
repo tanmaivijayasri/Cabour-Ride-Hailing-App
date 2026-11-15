@@ -2,7 +2,7 @@ import os
 import csv
 import io
 from functools import wraps
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from flask import (
     Flask, render_template, request, redirect, url_for, session,
@@ -12,12 +12,17 @@ import requests
 
 from config import Config, BASE_DIR
 from demand_config import DEMAND_RATIO
-from models import db, Account, AllowedLocation, Ride, Feedback, OTP
+from models import db, Account, AllowedLocation, Ride, Feedback, OTP, DeviceToken
 from utils import (
     haversine_km, road_distance_km, build_price_comparison, deep_link, generate_otp,
+    generate_secure_otp, hash_otp, verify_hashed_otp, normalize_indian_phone,
     send_email, new_tracking_token, is_valid_indian_phone, calc_competitor_fare
 )
 from services.live_fare_scraper import get_live_fares
+from services.fcm_service import (
+    notify_ride_requested, notify_ride_accepted, notify_ride_started,
+    notify_ride_completed, notify_sos_alert, is_fcm_configured
+)
 
 app = Flask(__name__)
 app.config.from_object(Config)
@@ -34,9 +39,45 @@ VIDEO_SUBDIRS = {
 # --------------------------------------------------------------------------
 # Bootstrap: create tables, seed admin + sample Vijayawada pickup/drop points
 # --------------------------------------------------------------------------
+def run_database_migrations():
+    """Safely apply schema migrations to SQLite without modifying or deleting existing records."""
+    import sqlite3
+    db_path = os.path.join(BASE_DIR, "instance", "cabapp.db")
+    if not os.path.exists(db_path):
+        return
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+
+    account_cols = [c[1] for c in cursor.execute("PRAGMA table_info(accounts)").fetchall()]
+    if "phone_verified" not in account_cols:
+        cursor.execute("ALTER TABLE accounts ADD COLUMN phone_verified BOOLEAN DEFAULT 0")
+        cursor.execute("UPDATE accounts SET phone_verified = 1 WHERE profile_completed = 1 OR role = 'admin'")
+    if "email_verified" not in account_cols:
+        cursor.execute("ALTER TABLE accounts ADD COLUMN email_verified BOOLEAN DEFAULT 0")
+        cursor.execute("UPDATE accounts SET email_verified = 1 WHERE profile_completed = 1 OR role = 'admin'")
+
+    otp_cols = [c[1] for c in cursor.execute("PRAGMA table_info(otps)").fetchall()]
+    new_otp_cols = [
+        ("phone", "VARCHAR(15)"),
+        ("account_id", "INTEGER"),
+        ("hashed_code", "VARCHAR(255)"),
+        ("expires_at", "DATETIME"),
+        ("sent_at", "DATETIME"),
+        ("attempts", "INTEGER DEFAULT 0"),
+        ("used", "BOOLEAN DEFAULT 0"),
+    ]
+    for col_name, col_type in new_otp_cols:
+        if col_name not in otp_cols:
+            cursor.execute(f"ALTER TABLE otps ADD COLUMN {col_name} {col_type}")
+
+    conn.commit()
+    conn.close()
+
+
 def bootstrap():
     os.makedirs(os.path.join(BASE_DIR, "instance"), exist_ok=True)
     db.create_all()
+    run_database_migrations()
 
     if not Account.query.filter_by(role="admin").first():
         admin = Account(
@@ -154,7 +195,8 @@ def register():
         role = request.form.get("role")
         name = request.form.get("name", "").strip()
         email = request.form.get("email", "").strip().lower()
-        phone = request.form.get("phone", "").strip()
+        raw_phone = request.form.get("phone", "").strip()
+        phone = normalize_indian_phone(raw_phone)
         gender = request.form.get("gender")
         password = request.form.get("password", "")
 
@@ -171,17 +213,18 @@ def register():
             flash("Password must be at least 6 characters.", "danger")
             return redirect(url_for("register"))
 
-        acc = Account(role=role, name=name, email=email, phone=phone, gender=gender)
+        acc = Account(
+            role=role, name=name, email=email, phone=phone, gender=gender,
+            email_verified=False, phone_verified=True
+        )
         acc.set_password(password)
         db.session.add(acc)
         db.session.commit()
 
         session["account_id"] = acc.id
         session["role"] = role
-        flash("Account created! Please complete your profile to continue.", "success")
-        if role == "user":
-            return redirect(url_for("user_profile_setup"))
-        return redirect(url_for("captain_profile_setup"))
+        flash("Account created! Please verify your email to continue.", "success")
+        return redirect(url_for("verify_email"))
 
     return render_template("register.html")
 
@@ -206,6 +249,11 @@ def login():
         if acc.role == "admin":
             return redirect(url_for("admin_dashboard"))
 
+        # If email is not verified and profile not completed, redirect to email verification
+        if not acc.email_verified and not acc.profile_completed:
+            flash("Please verify your email to continue.", "info")
+            return redirect(url_for("verify_email"))
+
         if not acc.profile_completed:
             flash("Please complete your profile first.", "info")
             return redirect(url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup"))
@@ -224,6 +272,277 @@ def login():
 def logout():
     session.clear()
     return redirect(url_for("landing"))
+
+
+# --------------------------------------------------------------------------
+# Unified Email OTP Service & Verification Routes
+# --------------------------------------------------------------------------
+def issue_email_otp(account_id, purpose="email_verify", is_resend=False):
+    """
+    Generate ONE secure 6-digit OTP, send it to the user's registered email,
+    and if OTP_DEVELOPMENT_MODE=true, expose that same OTP for screen display.
+    """
+    acc = Account.query.get(account_id)
+    if not acc:
+        return False, {"ok": False, "error": "Account not found."}, 404
+
+    if not acc.email or "@" not in acc.email:
+        return False, {"ok": False, "error": "Registered email is invalid."}, 400
+
+    dev_mode = app.config.get("OTP_DEVELOPMENT_MODE", True)
+    now = datetime.utcnow()
+    cooldown_seconds = app.config.get("OTP_COOLDOWN_SECONDS", 45)
+
+    # Cooldown check: find most recent OTP sent for this account and purpose
+    recent = (OTP.query.filter_by(account_id=acc.id, purpose=purpose)
+              .order_by(OTP.sent_at.desc()).first())
+    if recent and recent.sent_at:
+        elapsed = (now - recent.sent_at).total_seconds()
+        if elapsed < cooldown_seconds:
+            wait_remaining = max(1, int(cooldown_seconds - elapsed))
+            return False, {
+                "ok": False,
+                "error": f"Please wait {wait_remaining}s before requesting a new code.",
+                "cooldown_remaining": wait_remaining
+            }, 429
+
+    # Invalidate all prior active OTPs for this account and purpose
+    OTP.query.filter_by(account_id=acc.id, purpose=purpose, used=False).update(
+        {"used": True}
+    )
+
+    # Generate single cryptographically secure 6-digit OTP
+    plain_otp = generate_secure_otp()
+    secret_key = app.config["SECRET_KEY"]
+    hashed_code = hash_otp(plain_otp, secret_key)
+    expires_at = now + timedelta(minutes=app.config.get("OTP_EXPIRY_MINUTES", 5))
+
+    new_otp = OTP(
+        account_id=acc.id,
+        email=acc.email,
+        phone=acc.phone,
+        purpose=purpose,
+        hashed_code=hashed_code,
+        sent_at=now,
+        expires_at=expires_at,
+        attempts=0,
+        used=False,
+        verified=False,
+        code="HMACED"  # Satisfies NOT NULL constraint on existing table; raw code is never stored in DB
+    )
+    db.session.add(new_otp)
+    db.session.commit()
+
+    # Send the exact same OTP via existing send_email
+    subject = "Your Vijayawada Cabs Verification Code"
+    body_html = f"""
+    <div style="font-family: Arial, sans-serif; max-width: 580px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
+        <h2 style="color: #0c4a6e; margin-bottom: 8px;">Vijayawada Cabs Verification</h2>
+        <p style="color: #475569; font-size: 15px;">Hello {acc.name},</p>
+        <p style="color: #475569; font-size: 15px;">Your 6-digit verification code is:</p>
+        <div style="font-size: 32px; font-weight: 800; letter-spacing: 6px; color: #0284c7; padding: 12px 0;">
+            {plain_otp}
+        </div>
+        <p style="color: #64748b; font-size: 13px;">This code expires in 5 minutes. If you did not request this code, you can safely ignore this email.</p>
+    </div>
+    """
+    mail_ok, mail_err = send_email(Config, acc.email, subject, body_html)
+
+    # In production mode, if email delivery fails, return clear error
+    if not dev_mode and not mail_ok:
+        return False, {
+            "ok": False,
+            "error": f"Failed to deliver verification email ({mail_err}). Please check your email address or contact support."
+        }, 502
+
+    resp = {
+        "ok": True,
+        "email": acc.email,
+        "cooldown_seconds": cooldown_seconds,
+        "expires_in_seconds": app.config.get("OTP_EXPIRY_MINUTES", 5) * 60,
+        "email_sent": mail_ok
+    }
+
+    if dev_mode:
+        resp["dev_otp"] = plain_otp
+        resp["message"] = "Development Mode – This same OTP has also been sent to your registered email."
+    else:
+        resp["message"] = f"Verification code sent to {acc.email}."
+
+    return True, resp, 200
+
+
+def verify_email_otp(account_id, candidate_code, purpose="email_verify"):
+    """
+    Verify candidate OTP for the authenticated account.
+    - Bound to account_id and purpose
+    - Checks OTP exists, not used, not expired
+    - Enforces maximum 5 attempts
+    - Uses constant-time HMAC comparison
+    - Marks OTP as used and account as email_verified & phone_verified
+    Returns (success: bool, message: str, http_status: int)
+    """
+    if not candidate_code or not str(candidate_code).strip():
+        return False, "Please enter the 6-digit verification code.", 400
+
+    clean_code = str(candidate_code).strip()
+    if not clean_code.isdigit() or len(clean_code) != 6:
+        return False, "Verification code must be exactly 6 digits.", 400
+
+    acc = Account.query.get(account_id)
+    if not acc:
+        return False, "Account not found.", 404
+
+    now = datetime.utcnow()
+    otp = (OTP.query.filter_by(account_id=acc.id, purpose=purpose, used=False)
+           .order_by(OTP.sent_at.desc()).first())
+
+    if not otp:
+        return False, "No active OTP request found. Please request a new code.", 404
+
+    if otp.used:
+        return False, "This verification code has already been used. Please request a new one.", 400
+
+    if otp.attempts >= app.config.get("OTP_MAX_ATTEMPTS", 5):
+        return False, "Maximum verification attempts exceeded. Please request a new code.", 429
+
+    if otp.expires_at and now > otp.expires_at:
+        return False, "This verification code has expired. Please request a new one.", 410
+
+    # Constant-time HMAC comparison
+    secret_key = app.config["SECRET_KEY"]
+    if verify_hashed_otp(otp.hashed_code, clean_code, secret_key):
+        otp.used = True
+        otp.verified = True
+        acc.email_verified = True
+        acc.phone_verified = True  # Unified verification completes both requirements
+        db.session.commit()
+        return True, "Email verified successfully!", 200
+    else:
+        otp.attempts += 1
+        remaining = max(0, app.config.get("OTP_MAX_ATTEMPTS", 5) - otp.attempts)
+        db.session.commit()
+        if remaining == 0:
+            return False, "Incorrect code. Maximum attempts exceeded. Please request a new code.", 403
+        return False, f"Incorrect code. You have {remaining} attempt{'s' if remaining != 1 else ''} remaining.", 400
+
+
+@app.route("/verify-email", methods=["GET", "POST"])
+def verify_email():
+    if "account_id" not in session:
+        flash("Please log in or register first.", "warning")
+        return redirect(url_for("login"))
+
+    acc = current_account()
+    if not acc:
+        session.clear()
+        return redirect(url_for("login"))
+
+    if acc.email_verified:
+        flash("Your email is already verified.", "info")
+        if not acc.profile_completed:
+            return redirect(url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup"))
+        return redirect(url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))
+
+    dev_mode = app.config.get("OTP_DEVELOPMENT_MODE", True)
+
+    if request.method == "POST":
+        code = request.form.get("code", "").strip()
+        ok, msg, status_code = verify_email_otp(acc.id, code, purpose="email_verify")
+        if ok:
+            session.pop("dev_otp", None)
+            flash("Email verified successfully!", "success")
+            if not acc.profile_completed:
+                return redirect(url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup"))
+            return redirect(url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))
+        else:
+            flash(msg, "danger")
+            return redirect(url_for("verify_email"))
+
+    # GET request: check cooldown and active OTP
+    now = datetime.utcnow()
+    cooldown_seconds = app.config.get("OTP_COOLDOWN_SECONDS", 45)
+    recent = (OTP.query.filter_by(account_id=acc.id, purpose="email_verify")
+              .order_by(OTP.sent_at.desc()).first())
+
+    cooldown_remaining = 0
+    if recent and recent.sent_at:
+        elapsed = (now - recent.sent_at).total_seconds()
+        if elapsed < cooldown_seconds:
+            cooldown_remaining = max(1, int(cooldown_seconds - elapsed))
+
+    # Check for unexpired active OTP
+    active_otp = (OTP.query.filter_by(account_id=acc.id, purpose="email_verify", used=False)
+                  .filter(OTP.expires_at > now)
+                  .order_by(OTP.sent_at.desc()).first())
+
+    dev_otp_display = session.get("dev_otp")
+
+    # If no active unexpired OTP exists and cooldown allows, generate one
+    if not active_otp and cooldown_remaining == 0:
+        ok, resp, status = issue_email_otp(acc.id, purpose="email_verify")
+        if ok and dev_mode:
+            dev_otp_display = resp.get("dev_otp")
+            session["dev_otp"] = dev_otp_display
+            cooldown_remaining = resp.get("cooldown_seconds", cooldown_seconds)
+        elif not ok and not dev_mode:
+            flash(resp.get("error", "Could not send verification email."), "danger")
+
+    return render_template(
+        "verify_email.html",
+        acc=acc,
+        dev_mode=dev_mode,
+        dev_otp=dev_otp_display if dev_mode else None,
+        cooldown_remaining=cooldown_remaining
+    )
+
+
+@app.route("/verify-phone", methods=["GET", "POST"])
+def verify_phone():
+    # Redirect legacy or cached phone verification to unified email verification
+    return redirect(url_for("verify_email"))
+
+
+@app.route("/otp/request", methods=["POST"])
+@app.route("/otp/resend", methods=["POST"])
+def api_otp_request():
+    if "account_id" not in session:
+        return jsonify({"ok": False, "error": "Authentication required."}), 401
+
+    acc = current_account()
+    if not acc:
+        return jsonify({"ok": False, "error": "Account not found."}), 404
+
+    purpose = (request.get_json(silent=True) or {}).get("purpose", "email_verify")
+    ok, resp, status_code = issue_email_otp(acc.id, purpose=purpose, is_resend=True)
+    if ok and app.config.get("OTP_DEVELOPMENT_MODE", True):
+        session["dev_otp"] = resp.get("dev_otp")
+
+    return jsonify(resp), status_code
+
+
+@app.route("/otp/verify", methods=["POST"])
+def api_otp_verify():
+    if "account_id" not in session:
+        return jsonify({"ok": False, "error": "Authentication required."}), 401
+
+    acc = current_account()
+    if not acc:
+        return jsonify({"ok": False, "error": "Account not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    code = data.get("code", "")
+    purpose = data.get("purpose", "email_verify")
+    ok, msg, status_code = verify_email_otp(acc.id, code, purpose=purpose)
+
+    if ok:
+        session.pop("dev_otp", None)
+        next_url = (url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup")
+                    if not acc.profile_completed else
+                    url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))
+        return jsonify({"ok": True, "message": msg, "next_url": next_url}), 200
+    else:
+        return jsonify({"ok": False, "error": msg}), status_code
 
 
 # --------------------------------------------------------------------------
@@ -448,6 +767,80 @@ def api_fare_compare():
     })
 
 
+# --------------------------------------------------------------------------
+# FCM Device Token Management APIs
+# --------------------------------------------------------------------------
+@app.route("/api/v1/fcm/register", methods=["POST"])
+def api_fcm_register():
+    """Registers or updates an FCM device token for the currently authenticated account."""
+    data = request.get_json(silent=True) or {}
+    token = (data.get("token") or "").strip()
+    if not token:
+        return jsonify({"ok": False, "error": "FCM token is required"}), 400
+
+    platform = data.get("platform", "android")
+    device_model = data.get("device_model")
+    os_version = data.get("os_version")
+
+    account_id = session.get("account_id")
+    if not account_id:
+        return jsonify({
+            "ok": True,
+            "status": "guest_received",
+            "message": "Token recorded on device; will bind to account upon user login."
+        }), 200
+
+    # Upsert token
+    device_token = DeviceToken.query.filter_by(token=token).first()
+    if not device_token:
+        device_token = DeviceToken(
+            account_id=account_id,
+            token=token,
+            platform=platform,
+            device_model=device_model,
+            os_version=os_version
+        )
+        db.session.add(device_token)
+    else:
+        device_token.account_id = account_id
+        device_token.platform = platform
+        device_token.device_model = device_model
+        device_token.os_version = os_version
+        device_token.updated_at = datetime.utcnow()
+
+    db.session.commit()
+    return jsonify({
+        "ok": True,
+        "status": "registered",
+        "account_id": account_id
+    }), 200
+
+
+@app.route("/api/v1/fcm/unregister", methods=["POST"])
+def api_fcm_unregister():
+    """Unregisters an FCM token when a user logs out."""
+    data = request.get_json(silent=True) or {}
+    token = (data.get("token") or "").strip()
+    if token:
+        DeviceToken.query.filter_by(token=token).delete()
+        db.session.commit()
+    return jsonify({"ok": True, "status": "unregistered"}), 200
+
+
+@app.route("/api/v1/fcm/status", methods=["GET"])
+def api_fcm_status():
+    """Status check for Firebase push notification readiness."""
+    configured = is_fcm_configured()
+    token_count = DeviceToken.query.count()
+    return jsonify({
+        "ok": True,
+        "firebase_admin_configured": configured,
+        "registered_device_count": token_count,
+        "server_time": datetime.utcnow().isoformat()
+    }), 200
+
+
+
 @app.route("/user/book", methods=["GET", "POST"])
 @login_required("user")
 def book_cab():
@@ -523,6 +916,12 @@ def book_cab():
         )
         db.session.add(ride)
         db.session.commit()
+
+        # Push notification to eligible captains via FCM
+        try:
+            notify_ride_requested(ride)
+        except Exception as e:
+            app.logger.warning(f"FCM notify_ride_requested error: {e}")
 
         if guardian_email:
             tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
@@ -731,6 +1130,12 @@ def captain_accept_ride(ride_id):
         ride.live_updated_at = datetime.utcnow()
     db.session.commit()
 
+    # Push notification to rider via FCM
+    try:
+        notify_ride_accepted(ride)
+    except Exception as e:
+        app.logger.warning(f"FCM notify_ride_accepted error: {e}")
+
     flash(f"Ride {ride.ride_code} accepted!", "success")
     return redirect(url_for("captain_rides"))
 
@@ -742,6 +1147,11 @@ def captain_start_ride(ride_id):
     ride = Ride.query.filter_by(id=ride_id, captain_id=acc.id).first_or_404()
     ride.status = "ongoing"
     db.session.commit()
+
+    try:
+        notify_ride_started(ride)
+    except Exception as e:
+        app.logger.warning(f"FCM notify_ride_started error: {e}")
     return redirect(url_for("captain_rides"))
 
 
@@ -777,6 +1187,11 @@ def captain_complete_ride(ride_id):
     ride.status = "completed"
     ride.completed_at = datetime.utcnow()
     db.session.commit()
+
+    try:
+        notify_ride_completed(ride)
+    except Exception as e:
+        app.logger.warning(f"FCM notify_ride_completed error: {e}")
     flash(f"Ride {ride.ride_code} completed. Payment marked as {ride.payment_method.upper()}.", "success")
     return redirect(url_for("captain_dashboard"))
 

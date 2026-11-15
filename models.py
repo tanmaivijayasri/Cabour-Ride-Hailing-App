@@ -17,6 +17,8 @@ class Account(db.Model):
     phone = db.Column(db.String(15), nullable=False)
     password_hash = db.Column(db.String(255), nullable=False)
     gender = db.Column(db.String(10))  # male / female / other
+    phone_verified = db.Column(db.Boolean, default=False)
+    email_verified = db.Column(db.Boolean, default=False)
 
     # profile completion + admin approval workflow
     profile_completed = db.Column(db.Boolean, default=False)
@@ -140,8 +142,37 @@ class OTP(db.Model):
     __tablename__ = "otps"
 
     id = db.Column(db.Integer, primary_key=True)
-    email = db.Column(db.String(150), nullable=False)
-    code = db.Column(db.String(6), nullable=False)
-    purpose = db.Column(db.String(30), nullable=False)  # 'feedback' etc.
+    # Existing fields for backward compatibility with email OTP (e.g. booking OTP)
+    email = db.Column(db.String(150), nullable=True)
+    code = db.Column(db.String(6), nullable=True)
+    purpose = db.Column(db.String(30), nullable=False)  # 'booking', 'phone_verify', etc.
     verified = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    # Phone OTP fields
+    phone = db.Column(db.String(15), nullable=True)
+    account_id = db.Column(db.Integer, db.ForeignKey("accounts.id"), nullable=True)
+    hashed_code = db.Column(db.String(255), nullable=True)
+    expires_at = db.Column(db.DateTime, nullable=True)
+    sent_at = db.Column(db.DateTime, nullable=True)
+    attempts = db.Column(db.Integer, default=0)
+    used = db.Column(db.Boolean, default=False)
+
+    account = db.relationship("Account", foreign_keys=[account_id])
+
+
+class DeviceToken(db.Model):
+    """Stores mobile/FCM device tokens mapped to registered user/captain accounts."""
+    __tablename__ = "device_tokens"
+
+    id = db.Column(db.Integer, primary_key=True)
+    account_id = db.Column(db.Integer, db.ForeignKey("accounts.id"), nullable=False)
+    token = db.Column(db.String(500), unique=True, nullable=False)
+    platform = db.Column(db.String(20), default="android")
+    device_model = db.Column(db.String(100))
+    os_version = db.Column(db.String(50))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    account = db.relationship("Account", backref=db.backref("device_tokens", lazy="dynamic", cascade="all, delete-orphan"))
+

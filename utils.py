@@ -2,6 +2,8 @@ import math
 import random
 import smtplib
 import secrets
+import hmac
+import hashlib
 import requests
 from email.mime.text import MIMEText
 from datetime import datetime
@@ -248,8 +250,29 @@ def deep_link(platform, pickup_name, pickup_lat, pickup_lng, drop_name, drop_lat
     return "#"
 
 
-def generate_otp():
-    return str(random.randint(100000, 999999))
+def generate_secure_otp() -> str:
+    """Generate a cryptographically secure 6-digit OTP (100000 - 999999) using secrets."""
+    return f"{secrets.randbelow(900000) + 100000:06d}"
+
+
+def generate_otp() -> str:
+    """Alias for backwards compatibility."""
+    return generate_secure_otp()
+
+
+def hash_otp(otp_code: str, secret_key: str) -> str:
+    """Keyed HMAC-SHA256 hash for short 6-digit OTPs preventing rainbow-table precomputation."""
+    if not secret_key:
+        secret_key = "default-otp-secret-key"
+    return hmac.new(secret_key.encode("utf-8"), otp_code.strip().encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def verify_hashed_otp(stored_hash: str, candidate_code: str, secret_key: str) -> bool:
+    """Constant-time verification of candidate OTP against stored HMAC hash."""
+    if not stored_hash or not candidate_code:
+        return False
+    candidate_hash = hash_otp(candidate_code.strip(), secret_key)
+    return hmac.compare_digest(stored_hash, candidate_hash)
 
 
 def send_email(config, to_email, subject, body_html):
@@ -276,10 +299,23 @@ def new_tracking_token():
     return secrets.token_urlsafe(24)
 
 
-def is_valid_indian_phone(phone):
-    phone = phone.strip()
-    if not phone.isdigit():
+def normalize_indian_phone(phone: str) -> str:
+    """Normalize Indian phone number to 10-digit format."""
+    if not phone:
+        return ""
+    cleaned = re.sub(r"[\s\-\(\)\+]", "", str(phone).strip())
+    if cleaned.startswith("91") and len(cleaned) == 12:
+        cleaned = cleaned[2:]
+    elif cleaned.startswith("0") and len(cleaned) == 11:
+        cleaned = cleaned[1:]
+    return cleaned
+
+
+def is_valid_indian_phone(phone: str) -> bool:
+    """Check if normalized phone number is a valid 10-digit Indian mobile number."""
+    normalized = normalize_indian_phone(phone)
+    if not normalized.isdigit():
         return False
-    if len(phone) != 10:
+    if len(normalized) != 10:
         return False
-    return phone[0] in "6789"
+    return normalized[0] in "6789"

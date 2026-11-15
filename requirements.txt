@@ -5,3 +5,4 @@ Werkzeug
 pillow
 opencv-python-headless
 gunicorn
+firebase-admin

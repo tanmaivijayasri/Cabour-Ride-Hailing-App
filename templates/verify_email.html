@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}Verify Email — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="auth-wrap">
+  <div class="auth-card" style="max-width: 480px;">
+    <h2>Verify your email</h2>
+    <p class="auth-sub">
+      A 6-digit verification code was sent to <strong>{{ acc.email }}</strong>
+    </p>
+
+    {% if dev_mode and dev_otp %}
+    <div id="dev-otp-card" style="background: #eef7ff; border: 2px dashed #0284c7; border-radius: 12px; padding: 18px; margin-bottom: 20px; text-align: center;">
+      <div style="font-size: 0.75rem; font-weight: 700; letter-spacing: 0.05em; color: #0369a1; text-transform: uppercase;">
+        Development Mode
+      </div>
+      <div style="font-size: 0.95rem; font-weight: 600; color: #0c4a6e; margin-top: 6px;">
+        Development Mode &ndash; This same OTP has also been sent to your registered email.
+      </div>
+      <div id="dev-otp-display" style="font-size: 2.3rem; font-weight: 800; letter-spacing: 6px; color: #0284c7; margin: 12px 0; font-family: monospace;">
+        {{ dev_otp }}
+      </div>
+      <div style="font-size: 0.85rem; color: #0369a1;">
+        You can enter this code directly below without opening your email inbox.
+      </div>
+    </div>
+    {% elif not dev_mode %}
+    <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px; margin-bottom: 18px; font-size: 0.88rem; color: #475569;">
+      A 6-digit verification code has been sent to your registered email address. Please check your inbox (and spam folder) and enter it below.
+    </div>
+    {% endif %}
+
+    <div id="ajax-alert" style="display: none; padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 0.88rem;"></div>
+
+    <form method="POST" action="{{ url_for('verify_email') }}" id="otp-form">
+      <div class="field">
+        <label for="code">Enter 6-digit Verification Code</label>
+        <input
+          id="code"
+          type="text"
+          name="code"
+          inputmode="numeric"
+          pattern="[0-9]{6}"
+          maxlength="6"
+          placeholder="e.g. 123456"
+          autocomplete="one-time-code"
+          required
+          autofocus
+          style="font-size: 1.3rem; letter-spacing: 4px; text-align: center; font-weight: 700;"
+        >
+        <div class="field-hint">Code expires in 5 minutes. Maximum 5 incorrect attempts.</div>
+      </div>
+
+      <button class="btn-block" type="submit" id="submit-btn" style="margin-top: 8px;">
+        Verify Email
+      </button>
+    </form>
+
+    <div style="margin-top: 24px; text-align: center; border-top: 1px solid #f1f5f9; padding-top: 16px;">
+      <span style="font-size: 0.88rem; color: #64748b;">Didn't receive the email?</span>
+      <div style="margin-top: 6px;">
+        <button
+          type="button"
+          id="resend-btn"
+          class="btn-ghost"
+          style="display: inline-block; padding: 6px 14px; font-size: 0.85rem; cursor: pointer;"
+          {% if cooldown_remaining and cooldown_remaining > 0 %}disabled{% endif %}
+        >
+          Resend Code
+        </button>
+        <span id="cooldown-timer" style="font-size: 0.82rem; color: #94a3b8; margin-left: 8px;">
+          {% if cooldown_remaining and cooldown_remaining > 0 %}
+            (Wait {{ cooldown_remaining }}s)
+          {% endif %}
+        </span>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+  window.OTP_CONFIG = {
+    email: "{{ acc.email }}",
+    devMode: {{ 'true' if dev_mode else 'false' }},
+    initialCooldown: {{ cooldown_remaining or 0 }}
+  };
+</script>
+<script src="{{ url_for('static', filename='js/otp.js') }}"></script>
+{% endblock %}

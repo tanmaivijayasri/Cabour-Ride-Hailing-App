@@ -11,6 +11,15 @@ class Config:
     UPLOAD_FOLDER = os.path.join(BASE_DIR, "static", "uploads")
     MAX_CONTENT_LENGTH = 60 * 1024 * 1024  # 60 MB, videos are heavy
 
+    # ---- Mobile OTP configuration ----
+    # Set OTP_DEVELOPMENT_MODE=true in dev; in production set to false.
+    OTP_DEVELOPMENT_MODE = os.environ.get("OTP_DEVELOPMENT_MODE", "true").strip().lower() in ("true", "1", "yes")
+    OTP_EXPIRY_MINUTES = 5
+    OTP_MAX_ATTEMPTS = 5
+    OTP_COOLDOWN_SECONDS = 45
+    # In production, specify a valid SMS provider name. If unset or empty, fails safely.
+    SMS_PROVIDER = os.environ.get("SMS_PROVIDER", "").strip().lower()
+
     # ---- SMTP settings for OTP / guardian tracking mails ----
     # Fill these in with real credentials before going live.
     # For Gmail: turn on 2FA and create an "App Password" - normal password will not work.
