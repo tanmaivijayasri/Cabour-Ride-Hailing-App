@@ -8,8 +8,41 @@
 
     <form method="POST" style="margin-bottom:16px;">
       <input type="hidden" name="stage" value="send_otp">
-      <button class="btn-block outline" type="submit">Send booking OTP to my email</button>
+      <button class="btn-block outline" type="submit" {% if cooldown_remaining and cooldown_remaining > 0 %}disabled{% endif %}>
+        {% if cooldown_remaining and cooldown_remaining > 0 %}
+          Resend booking OTP (wait {{ cooldown_remaining }}s)
+        {% elif booking_otp %}
+          Resend booking OTP
+        {% else %}
+          Send booking OTP
+        {% endif %}
+      </button>
     </form>
+
+    {% if show_on_screen and booking_otp %}
+    <div id="booking-otp-card" style="background: #eef7ff; border: 2px dashed #0284c7; border-radius: 12px; padding: 16px; margin-bottom: 18px; text-align: center;">
+      <div style="font-size: 0.75rem; font-weight: 700; letter-spacing: 0.05em; color: #0369a1; text-transform: uppercase;">
+        Booking Verification Code
+      </div>
+      <div id="booking-otp-status" style="font-size: 0.92rem; font-weight: 600; color: #0c4a6e; margin-top: 6px;">
+        {% if email_warning %}
+          Email delivery unavailable ({{ email_warning }}). Use this OTP on screen to confirm your booking.
+        {% else %}
+          This same booking OTP has also been sent to {{ acc.email }}.
+        {% endif %}
+      </div>
+      <div id="booking-otp-display" style="font-size: 2.1rem; font-weight: 800; letter-spacing: 6px; color: #0284c7; margin: 10px 0; font-family: monospace;">
+        {{ booking_otp }}
+      </div>
+      <div style="font-size: 0.82rem; color: #0369a1;">
+        Valid for 5 minutes. Maximum 5 incorrect attempts.
+      </div>
+    </div>
+    {% elif email_warning %}
+    <div style="background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 12px; margin-bottom: 16px; font-size: 0.88rem; color: #92400e;">
+      Email delivery status: {{ email_warning }}
+    </div>
+    {% endif %}
 
     <form method="POST" id="book-form">
       <input type="hidden" name="stage" value="book">

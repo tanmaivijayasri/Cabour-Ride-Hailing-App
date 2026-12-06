@@ -250,6 +250,8 @@ def login():
             flash("This account has been removed by the admin. Contact support.", "danger")
             return redirect(url_for("login"))
 
+        _clear_otp_session("email_verify")
+        _clear_otp_session("booking")
         session["account_id"] = acc.id
         session["role"] = acc.role
 
@@ -297,7 +299,7 @@ def issue_email_otp(account_id, purpose="email_verify", is_resend=False):
     if not acc.email or "@" not in acc.email:
         return False, {"ok": False, "error": "Registered email is invalid."}, 400
 
-    show_on_screen = bool(app.config.get("OTP_SHOW_ON_SCREEN", True))
+    show_on_screen = bool(app.config.get("OTP_SHOW_ON_SCREEN", False))
     now = datetime.utcnow()
     cooldown_seconds = app.config.get("OTP_COOLDOWN_SECONDS", 45)
 
@@ -342,12 +344,20 @@ def issue_email_otp(account_id, purpose="email_verify", is_resend=False):
     db.session.commit()
 
     # Send the exact same OTP via bounded-timeout HTTPS API (Resend) or SMTP
-    subject = "Your Vijayawada Cabs Verification Code"
+    if purpose == "booking":
+        subject = "Your Vijayawada Cabs Booking Verification Code"
+        heading = "Vijayawada Cabs Booking Verification"
+        lead = "Your 6-digit ride booking verification code is:"
+    else:
+        subject = "Your Vijayawada Cabs Verification Code"
+        heading = "Vijayawada Cabs Verification"
+        lead = "Your 6-digit verification code is:"
+
     body_html = f"""
     <div style="font-family: Arial, sans-serif; max-width: 580px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
-        <h2 style="color: #0c4a6e; margin-bottom: 8px;">Vijayawada Cabs Verification</h2>
+        <h2 style="color: #0c4a6e; margin-bottom: 8px;">{heading}</h2>
         <p style="color: #475569; font-size: 15px;">Hello {acc.name},</p>
-        <p style="color: #475569; font-size: 15px;">Your 6-digit verification code is:</p>
+        <p style="color: #475569; font-size: 15px;">{lead}</p>
         <div style="font-size: 32px; font-weight: 800; letter-spacing: 6px; color: #0284c7; padding: 12px 0;">
             {plain_otp}
         </div>
@@ -394,14 +404,14 @@ def issue_email_otp(account_id, purpose="email_verify", is_resend=False):
     return True, resp, 200
 
 
-def verify_email_otp(account_id, candidate_code, purpose="email_verify"):
+def verify_email_otp(account_id, candidate_code, purpose="email_verify", consume=True):
     """
     Verify candidate OTP for the authenticated account.
     - Bound to account_id and purpose
     - Checks OTP exists, not used, not expired
     - Enforces maximum 5 attempts
     - Uses constant-time HMAC comparison
-    - Marks OTP as used and account as email_verified & phone_verified
+    - Only marks account email_verified/phone_verified for purpose='email_verify'
     Returns (success: bool, message: str, http_status: int)
     """
     if not candidate_code or not str(candidate_code).strip():
@@ -434,12 +444,16 @@ def verify_email_otp(account_id, candidate_code, purpose="email_verify"):
     # Constant-time HMAC comparison
     secret_key = app.config["SECRET_KEY"]
     if verify_hashed_otp(otp.hashed_code, clean_code, secret_key):
-        otp.used = True
-        otp.verified = True
-        acc.email_verified = True
-        acc.phone_verified = True  # Unified verification completes both requirements
-        db.session.commit()
-        return True, "Email verified successfully!", 200
+        if consume:
+            otp.used = True
+            otp.verified = True
+            if purpose == "email_verify":
+                acc.email_verified = True
+                acc.phone_verified = True  # Unified verification completes both requirements
+            db.session.commit()
+        return True, (
+            "Email verified successfully!" if purpose == "email_verify" else "OTP verified successfully!"
+        ), 200
     else:
         otp.attempts += 1
         remaining = max(0, app.config.get("OTP_MAX_ATTEMPTS", 5) - otp.attempts)
@@ -447,6 +461,68 @@ def verify_email_otp(account_id, candidate_code, purpose="email_verify"):
         if remaining == 0:
             return False, "Incorrect code. Maximum attempts exceeded. Please request a new code.", 403
         return False, f"Incorrect code. You have {remaining} attempt{'s' if remaining != 1 else ''} remaining.", 400
+
+
+def _clear_otp_session(purpose="email_verify"):
+    """Remove cached screen OTP and warning keys for the given OTP purpose."""
+    if purpose == "booking":
+        session.pop("booking_screen_otp", None)
+        session.pop("booking_otp_account_id", None)
+        session.pop("booking_email_warning", None)
+    else:
+        session.pop("dev_otp", None)
+        session.pop("screen_otp", None)
+        session.pop("screen_otp_account_id", None)
+        session.pop("otp_email_warning", None)
+
+
+def _store_otp_session(account_id, purpose, resp):
+    """Store screen OTP (only when enabled) and email warning scoped to account_id and purpose."""
+    show_on_screen = bool(app.config.get("OTP_SHOW_ON_SCREEN", False))
+    otp_val = resp.get("screen_otp") or resp.get("dev_otp")
+    if purpose == "booking":
+        if show_on_screen and otp_val:
+            session["booking_screen_otp"] = otp_val
+            session["booking_otp_account_id"] = account_id
+        if resp.get("email_sent"):
+            session.pop("booking_email_warning", None)
+        else:
+            session["booking_email_warning"] = resp.get("email_error") or "Email delivery failed."
+    else:
+        if show_on_screen and otp_val:
+            session["screen_otp"] = otp_val
+            session["dev_otp"] = otp_val
+            session["screen_otp_account_id"] = account_id
+        if resp.get("email_sent"):
+            session.pop("otp_email_warning", None)
+        else:
+            session["otp_email_warning"] = resp.get("email_error") or "Email delivery failed."
+
+
+def _get_active_otp_state(account_id, purpose):
+    """Return (active_otp, cooldown_remaining) and purge expired/foreign session OTPs."""
+    now = datetime.utcnow()
+    cooldown_seconds = app.config.get("OTP_COOLDOWN_SECONDS", 45)
+    max_attempts = app.config.get("OTP_MAX_ATTEMPTS", 5)
+
+    recent = (OTP.query.filter_by(account_id=account_id, purpose=purpose)
+              .order_by(OTP.sent_at.desc()).first())
+    cooldown_remaining = 0
+    if recent and recent.sent_at:
+        elapsed = (now - recent.sent_at).total_seconds()
+        if elapsed < cooldown_seconds:
+            cooldown_remaining = max(1, int(cooldown_seconds - elapsed))
+
+    active_otp = (OTP.query.filter_by(account_id=account_id, purpose=purpose, used=False)
+                  .filter(OTP.expires_at > now)
+                  .filter(OTP.attempts < max_attempts)
+                  .order_by(OTP.sent_at.desc()).first())
+
+    owner_key = "booking_otp_account_id" if purpose == "booking" else "screen_otp_account_id"
+    if not active_otp or session.get(owner_key) != account_id:
+        _clear_otp_session(purpose)
+
+    return active_otp, cooldown_remaining
 
 
 @app.route("/verify-email", methods=["GET", "POST"])
@@ -466,41 +542,25 @@ def verify_email():
             return redirect(url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup"))
         return redirect(url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))
 
-    show_on_screen = bool(app.config.get("OTP_SHOW_ON_SCREEN", True))
+    show_on_screen = bool(app.config.get("OTP_SHOW_ON_SCREEN", False))
     dev_mode = bool(app.config.get("OTP_DEVELOPMENT_MODE", True))
 
     if request.method == "POST":
         code = request.form.get("code", "").strip()
         ok, msg, status_code = verify_email_otp(acc.id, code, purpose="email_verify")
         if ok:
-            session.pop("dev_otp", None)
-            session.pop("screen_otp", None)
-            session.pop("otp_email_warning", None)
+            _clear_otp_session("email_verify")
             flash("Email verified successfully!", "success")
             if not acc.profile_completed:
                 return redirect(url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup"))
             return redirect(url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))
         else:
+            if status_code in (404, 410, 429, 403):
+                _clear_otp_session("email_verify")
             flash(msg, "danger")
             return redirect(url_for("verify_email"))
 
-    # GET request: check cooldown and active OTP
-    now = datetime.utcnow()
-    cooldown_seconds = app.config.get("OTP_COOLDOWN_SECONDS", 45)
-    recent = (OTP.query.filter_by(account_id=acc.id, purpose="email_verify")
-              .order_by(OTP.sent_at.desc()).first())
-
-    cooldown_remaining = 0
-    if recent and recent.sent_at:
-        elapsed = (now - recent.sent_at).total_seconds()
-        if elapsed < cooldown_seconds:
-            cooldown_remaining = max(1, int(cooldown_seconds - elapsed))
-
-    # Check for unexpired active OTP
-    active_otp = (OTP.query.filter_by(account_id=acc.id, purpose="email_verify", used=False)
-                  .filter(OTP.expires_at > now)
-                  .order_by(OTP.sent_at.desc()).first())
-
+    active_otp, cooldown_remaining = _get_active_otp_state(acc.id, "email_verify")
     screen_otp_display = session.get("screen_otp") or session.get("dev_otp")
     email_warning = session.get("otp_email_warning")
 
@@ -509,17 +569,10 @@ def verify_email():
     if should_issue and cooldown_remaining == 0:
         ok, resp, status = issue_email_otp(acc.id, purpose="email_verify")
         if ok:
-            cooldown_remaining = resp.get("cooldown_seconds", cooldown_seconds)
-            if show_on_screen:
-                screen_otp_display = resp.get("screen_otp") or resp.get("dev_otp")
-                session["screen_otp"] = screen_otp_display
-                session["dev_otp"] = screen_otp_display
-            if resp.get("email_sent"):
-                session.pop("otp_email_warning", None)
-                email_warning = None
-            else:
-                email_warning = resp.get("email_error") or "Email delivery failed."
-                session["otp_email_warning"] = email_warning
+            cooldown_remaining = resp.get("cooldown_seconds", app.config.get("OTP_COOLDOWN_SECONDS", 45))
+            _store_otp_session(acc.id, "email_verify", resp)
+            screen_otp_display = session.get("screen_otp") if show_on_screen else None
+            email_warning = session.get("otp_email_warning")
         else:
             flash(resp.get("error", "Could not send verification email."), "danger")
 
@@ -552,16 +605,12 @@ def api_otp_request():
         return jsonify({"ok": False, "error": "Account not found."}), 404
 
     purpose = (request.get_json(silent=True) or {}).get("purpose", "email_verify")
+    if purpose not in ("email_verify", "booking"):
+        return jsonify({"ok": False, "error": "Unsupported OTP purpose."}), 400
+
     ok, resp, status_code = issue_email_otp(acc.id, purpose=purpose, is_resend=True)
     if ok:
-        if app.config.get("OTP_SHOW_ON_SCREEN", True):
-            otp_val = resp.get("screen_otp") or resp.get("dev_otp")
-            session["screen_otp"] = otp_val
-            session["dev_otp"] = otp_val
-        if resp.get("email_sent"):
-            session.pop("otp_email_warning", None)
-        else:
-            session["otp_email_warning"] = resp.get("email_error") or "Email delivery failed."
+        _store_otp_session(acc.id, purpose, resp)
 
     return jsonify(resp), status_code
 
@@ -578,17 +627,22 @@ def api_otp_verify():
     data = request.get_json(silent=True) or {}
     code = data.get("code", "")
     purpose = data.get("purpose", "email_verify")
+    if purpose not in ("email_verify", "booking"):
+        return jsonify({"ok": False, "error": "Unsupported OTP purpose."}), 400
+
     ok, msg, status_code = verify_email_otp(acc.id, code, purpose=purpose)
 
     if ok:
-        session.pop("dev_otp", None)
-        session.pop("screen_otp", None)
-        session.pop("otp_email_warning", None)
+        _clear_otp_session(purpose)
+        if purpose == "booking":
+            return jsonify({"ok": True, "message": msg}), 200
         next_url = (url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup")
                     if not acc.profile_completed else
                     url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))
         return jsonify({"ok": True, "message": msg, "next_url": next_url}), 200
     else:
+        if status_code in (404, 410, 429, 403):
+            _clear_otp_session(purpose)
         return jsonify({"ok": False, "error": msg}), status_code
 
 
@@ -897,23 +951,27 @@ def book_cab():
         return redirect(url_for("user_dashboard"))
 
     locations = AllowedLocation.query.order_by(AllowedLocation.name).all()
+    show_on_screen = bool(app.config.get("OTP_SHOW_ON_SCREEN", False))
 
     if request.method == "POST":
         stage = request.form.get("stage", "book")
 
         if stage == "send_otp":
-            otp = OTP(email=acc.email, code=generate_otp(), purpose="booking")
-            db.session.add(otp)
-            db.session.commit()
-            body = f"<p>Your Vijayawada Cabs booking verification code is:</p><h2>{otp.code}</h2>"
-            ok, err = send_email(Config, acc.email, "Your booking OTP", body)
+            ok, resp, _status = issue_email_otp(acc.id, purpose="booking")
             if ok:
-                flash("OTP sent to your registered email. Enter it below to confirm your booking.", "success")
+                _store_otp_session(acc.id, "booking", resp)
+                if resp.get("email_sent"):
+                    flash("Booking OTP sent to your registered email. Enter it below to confirm your booking.", "success")
+                elif show_on_screen:
+                    flash(
+                        f"Booking OTP shown on screen. Email delivery unavailable ({resp.get('email_error') or 'error'}).",
+                        "warning",
+                    )
             else:
-                flash(f"Could not send OTP ({err}). Check SMTP settings.", "danger")
+                flash(resp.get("error", "Could not generate booking OTP."), "danger")
             return redirect(url_for("book_cab"))
 
-        # stage == "book" -> OTP must be verified first
+        # stage == "book" -> OTP must be verified before booking
         otp_code = request.form.get("otp", "").strip()
         pickup_name = request.form.get("pickup_name", "").strip()
         drop_name = request.form.get("drop_name", "").strip()
@@ -921,10 +979,11 @@ def book_cab():
         guardian_email = request.form.get("guardian_email", "").strip()
         video_path = request.form.get("video_path")
 
-        otp_row = (OTP.query.filter_by(email=acc.email, code=otp_code, purpose="booking", verified=False)
-                   .order_by(OTP.created_at.desc()).first())
-        if not otp_code or not otp_row:
-            flash("Enter the valid OTP sent to your email before booking.", "danger")
+        otp_ok, otp_msg, otp_status = verify_email_otp(acc.id, otp_code, purpose="booking", consume=False)
+        if not otp_ok:
+            if otp_status in (404, 410, 429, 403):
+                _clear_otp_session("booking")
+            flash(otp_msg, "danger")
             return redirect(url_for("book_cab"))
 
         # Text fields, but only admin-listed place names are ever accepted -
@@ -939,7 +998,12 @@ def book_cab():
             flash("Please record your ride-start verification video.", "danger")
             return redirect(url_for("book_cab"))
 
-        otp_row.verified = True  # consume the OTP so it can't be reused
+        consumed_ok, consumed_msg, _ = verify_email_otp(acc.id, otp_code, purpose="booking", consume=True)
+        if not consumed_ok:
+            flash(consumed_msg, "danger")
+            return redirect(url_for("book_cab"))
+
+        _clear_otp_session("booking")
 
         distance, duration_min, _src = road_distance_km(
             pickup.latitude, pickup.longitude,
@@ -987,7 +1051,19 @@ def book_cab():
         flash(f"Ride booked! Your ride ID is {ride.ride_code}. Waiting for a captain to accept.", "success")
         return redirect(url_for("user_dashboard"))
 
-    return render_template("user/book_cab.html", locations=locations)
+    _active_booking_otp, cooldown_remaining = _get_active_otp_state(acc.id, "booking")
+    booking_otp = session.get("booking_screen_otp") if show_on_screen else None
+    booking_email_warning = session.get("booking_email_warning")
+
+    return render_template(
+        "user/book_cab.html",
+        acc=acc,
+        locations=locations,
+        show_on_screen=show_on_screen,
+        booking_otp=booking_otp,
+        email_warning=booking_email_warning,
+        cooldown_remaining=cooldown_remaining,
+    )
 
 
 @app.route("/track/<token>")
