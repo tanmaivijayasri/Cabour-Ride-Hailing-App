@@ -3,17 +3,28 @@ import os
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 
 
+def normalize_database_url(raw_url: str | None) -> str:
+    """Normalize DATABASE_URL so PostgreSQL explicitly uses the psycopg2 driver."""
+    if not raw_url or not str(raw_url).strip():
+        return "sqlite:///" + os.path.join(BASE_DIR, "instance", "cabapp.db")
+
+    url = str(raw_url).strip()
+    if url.startswith("postgresql+psycopg2://"):
+        return url
+    if url.startswith("postgres+psycopg2://"):
+        return url.replace("postgres+psycopg2://", "postgresql+psycopg2://", 1)
+    if url.startswith("postgres://"):
+        return url.replace("postgres://", "postgresql+psycopg2://", 1)
+    if url.startswith("postgresql://"):
+        return url.replace("postgresql://", "postgresql+psycopg2://", 1)
+    return url
+
+
 class Config:
     SECRET_KEY = os.environ.get("SECRET_KEY", "change-this-secret-key-in-production")
 
     # Database: Use DATABASE_URL from Render/PostgreSQL if provided; fallback to local SQLite
-    _db_url = os.environ.get("DATABASE_URL")
-    if _db_url:
-        if _db_url.startswith("postgres://"):
-            _db_url = _db_url.replace("postgres://", "postgresql://", 1)
-        SQLALCHEMY_DATABASE_URI = _db_url
-    else:
-        SQLALCHEMY_DATABASE_URI = "sqlite:///" + os.path.join(BASE_DIR, "instance", "cabapp.db")
+    SQLALCHEMY_DATABASE_URI = normalize_database_url(os.environ.get("DATABASE_URL"))
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
     UPLOAD_FOLDER = os.path.join(BASE_DIR, "static", "uploads")
