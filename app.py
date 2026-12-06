@@ -41,6 +41,9 @@ VIDEO_SUBDIRS = {
 # --------------------------------------------------------------------------
 def run_database_migrations():
     """Safely apply schema migrations to SQLite without modifying or deleting existing records."""
+    if not str(db.engine.url).startswith("sqlite"):
+        return
+
     import sqlite3
     db_path = os.path.join(BASE_DIR, "instance", "cabapp.db")
     if not os.path.exists(db_path):
@@ -80,16 +83,20 @@ def bootstrap():
     run_database_migrations()
 
     if not Account.query.filter_by(role="admin").first():
-        admin = Account(
-            role="admin",
-            name="Platform Admin",
-            email=Config.ADMIN_EMAIL,
-            phone="9999999999",
-            status="approved",
-            profile_completed=True,
-        )
-        admin.set_password(Config.ADMIN_PASSWORD)
-        db.session.add(admin)
+        admin_password = Config.ADMIN_PASSWORD
+        if admin_password:
+            admin = Account(
+                role="admin",
+                name="Platform Admin",
+                email=Config.ADMIN_EMAIL,
+                phone="9999999999",
+                status="approved",
+                profile_completed=True,
+                phone_verified=True,
+                email_verified=True,
+            )
+            admin.set_password(admin_password)
+            db.session.add(admin)
 
     sample_points = [
         ("Vijayawada Railway Station", 16.5175, 80.6220),
@@ -280,7 +287,8 @@ def logout():
 def issue_email_otp(account_id, purpose="email_verify", is_resend=False):
     """
     Generate ONE secure 6-digit OTP, send it to the user's registered email,
-    and if OTP_DEVELOPMENT_MODE=true, expose that same OTP for screen display.
+    and if OTP_SHOW_ON_SCREEN=true, expose that same OTP for screen display
+    independently of email delivery status.
     """
     acc = Account.query.get(account_id)
     if not acc:
@@ -289,7 +297,7 @@ def issue_email_otp(account_id, purpose="email_verify", is_resend=False):
     if not acc.email or "@" not in acc.email:
         return False, {"ok": False, "error": "Registered email is invalid."}, 400
 
-    dev_mode = app.config.get("OTP_DEVELOPMENT_MODE", True)
+    show_on_screen = bool(app.config.get("OTP_SHOW_ON_SCREEN", True))
     now = datetime.utcnow()
     cooldown_seconds = app.config.get("OTP_COOLDOWN_SECONDS", 45)
 
@@ -333,7 +341,7 @@ def issue_email_otp(account_id, purpose="email_verify", is_resend=False):
     db.session.add(new_otp)
     db.session.commit()
 
-    # Send the exact same OTP via existing send_email
+    # Send the exact same OTP via bounded-timeout HTTPS API (Resend) or SMTP
     subject = "Your Vijayawada Cabs Verification Code"
     body_html = f"""
     <div style="font-family: Arial, sans-serif; max-width: 580px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
@@ -346,13 +354,17 @@ def issue_email_otp(account_id, purpose="email_verify", is_resend=False):
         <p style="color: #64748b; font-size: 13px;">This code expires in 5 minutes. If you did not request this code, you can safely ignore this email.</p>
     </div>
     """
-    mail_ok, mail_err = send_email(Config, acc.email, subject, body_html)
+    mail_ok, mail_err = send_email(app.config, acc.email, subject, body_html)
 
-    # In production mode, if email delivery fails, return clear error
-    if not dev_mode and not mail_ok:
+    # If screen OTP is disabled and email failed, return a clear error response
+    if not show_on_screen and not mail_ok:
+        app.logger.warning(f"OTP email delivery failed for account {acc.id}: {mail_err}")
         return False, {
             "ok": False,
-            "error": f"Failed to deliver verification email ({mail_err}). Please check your email address or contact support."
+            "email_sent": False,
+            "email_error": mail_err,
+            "cooldown_seconds": cooldown_seconds,
+            "error": f"Failed to deliver verification email ({mail_err}). Please check email configuration or try again."
         }, 502
 
     resp = {
@@ -360,12 +372,22 @@ def issue_email_otp(account_id, purpose="email_verify", is_resend=False):
         "email": acc.email,
         "cooldown_seconds": cooldown_seconds,
         "expires_in_seconds": app.config.get("OTP_EXPIRY_MINUTES", 5) * 60,
-        "email_sent": mail_ok
+        "email_sent": mail_ok,
+        "email_error": None if mail_ok else mail_err,
+        "show_on_screen": show_on_screen,
     }
 
-    if dev_mode:
+    if show_on_screen:
+        resp["screen_otp"] = plain_otp
         resp["dev_otp"] = plain_otp
-        resp["message"] = "Development Mode – This same OTP has also been sent to your registered email."
+        if mail_ok:
+            resp["message"] = f"This same OTP has also been sent to {acc.email}."
+        else:
+            app.logger.warning(f"OTP email delivery failed for account {acc.id} (screen OTP shown): {mail_err}")
+            resp["message"] = (
+                f"OTP shown on screen. Email delivery failed ({mail_err}) — "
+                "you can still verify with the code on screen."
+            )
     else:
         resp["message"] = f"Verification code sent to {acc.email}."
 
@@ -444,13 +466,16 @@ def verify_email():
             return redirect(url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup"))
         return redirect(url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))
 
-    dev_mode = app.config.get("OTP_DEVELOPMENT_MODE", True)
+    show_on_screen = bool(app.config.get("OTP_SHOW_ON_SCREEN", True))
+    dev_mode = bool(app.config.get("OTP_DEVELOPMENT_MODE", True))
 
     if request.method == "POST":
         code = request.form.get("code", "").strip()
         ok, msg, status_code = verify_email_otp(acc.id, code, purpose="email_verify")
         if ok:
             session.pop("dev_otp", None)
+            session.pop("screen_otp", None)
+            session.pop("otp_email_warning", None)
             flash("Email verified successfully!", "success")
             if not acc.profile_completed:
                 return redirect(url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup"))
@@ -476,23 +501,36 @@ def verify_email():
                   .filter(OTP.expires_at > now)
                   .order_by(OTP.sent_at.desc()).first())
 
-    dev_otp_display = session.get("dev_otp")
+    screen_otp_display = session.get("screen_otp") or session.get("dev_otp")
+    email_warning = session.get("otp_email_warning")
 
-    # If no active unexpired OTP exists and cooldown allows, generate one
-    if not active_otp and cooldown_remaining == 0:
+    # Issue a new OTP when there is no active OTP (or screen OTP is needed and missing) and cooldown allows
+    should_issue = (not active_otp) or (show_on_screen and not screen_otp_display)
+    if should_issue and cooldown_remaining == 0:
         ok, resp, status = issue_email_otp(acc.id, purpose="email_verify")
-        if ok and dev_mode:
-            dev_otp_display = resp.get("dev_otp")
-            session["dev_otp"] = dev_otp_display
+        if ok:
             cooldown_remaining = resp.get("cooldown_seconds", cooldown_seconds)
-        elif not ok and not dev_mode:
+            if show_on_screen:
+                screen_otp_display = resp.get("screen_otp") or resp.get("dev_otp")
+                session["screen_otp"] = screen_otp_display
+                session["dev_otp"] = screen_otp_display
+            if resp.get("email_sent"):
+                session.pop("otp_email_warning", None)
+                email_warning = None
+            else:
+                email_warning = resp.get("email_error") or "Email delivery failed."
+                session["otp_email_warning"] = email_warning
+        else:
             flash(resp.get("error", "Could not send verification email."), "danger")
 
     return render_template(
         "verify_email.html",
         acc=acc,
+        show_on_screen=show_on_screen,
         dev_mode=dev_mode,
-        dev_otp=dev_otp_display if dev_mode else None,
+        screen_otp=screen_otp_display if show_on_screen else None,
+        dev_otp=screen_otp_display if show_on_screen else None,
+        email_warning=email_warning,
         cooldown_remaining=cooldown_remaining
     )
 
@@ -515,8 +553,15 @@ def api_otp_request():
 
     purpose = (request.get_json(silent=True) or {}).get("purpose", "email_verify")
     ok, resp, status_code = issue_email_otp(acc.id, purpose=purpose, is_resend=True)
-    if ok and app.config.get("OTP_DEVELOPMENT_MODE", True):
-        session["dev_otp"] = resp.get("dev_otp")
+    if ok:
+        if app.config.get("OTP_SHOW_ON_SCREEN", True):
+            otp_val = resp.get("screen_otp") or resp.get("dev_otp")
+            session["screen_otp"] = otp_val
+            session["dev_otp"] = otp_val
+        if resp.get("email_sent"):
+            session.pop("otp_email_warning", None)
+        else:
+            session["otp_email_warning"] = resp.get("email_error") or "Email delivery failed."
 
     return jsonify(resp), status_code
 
@@ -537,6 +582,8 @@ def api_otp_verify():
 
     if ok:
         session.pop("dev_otp", None)
+        session.pop("screen_otp", None)
+        session.pop("otp_email_warning", None)
         next_url = (url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup")
                     if not acc.profile_completed else
                     url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))

@@ -6,3 +6,4 @@ pillow
 opencv-python-headless
 gunicorn
 firebase-admin
+psycopg2-binary

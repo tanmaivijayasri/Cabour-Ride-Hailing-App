@@ -5,13 +5,24 @@ BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 
 class Config:
     SECRET_KEY = os.environ.get("SECRET_KEY", "change-this-secret-key-in-production")
-    SQLALCHEMY_DATABASE_URI = "sqlite:///" + os.path.join(BASE_DIR, "instance", "cabapp.db")
+
+    # Database: Use DATABASE_URL from Render/PostgreSQL if provided; fallback to local SQLite
+    _db_url = os.environ.get("DATABASE_URL")
+    if _db_url:
+        if _db_url.startswith("postgres://"):
+            _db_url = _db_url.replace("postgres://", "postgresql://", 1)
+        SQLALCHEMY_DATABASE_URI = _db_url
+    else:
+        SQLALCHEMY_DATABASE_URI = "sqlite:///" + os.path.join(BASE_DIR, "instance", "cabapp.db")
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
     UPLOAD_FOLDER = os.path.join(BASE_DIR, "static", "uploads")
     MAX_CONTENT_LENGTH = 60 * 1024 * 1024  # 60 MB, videos are heavy
 
-    # ---- Mobile OTP configuration ----
+    # ---- Mobile / Email OTP configuration ----
+    # OTP_SHOW_ON_SCREEN controls whether the generated 6-digit OTP is shown
+    # directly on the verification screen, independent of email delivery.
+    OTP_SHOW_ON_SCREEN = os.environ.get("OTP_SHOW_ON_SCREEN", "false").strip().lower() in ("true", "1", "yes")
     # Set OTP_DEVELOPMENT_MODE=true in dev; in production set to false.
     OTP_DEVELOPMENT_MODE = os.environ.get("OTP_DEVELOPMENT_MODE", "true").strip().lower() in ("true", "1", "yes")
     OTP_EXPIRY_MINUTES = 5
@@ -20,25 +31,30 @@ class Config:
     # In production, specify a valid SMS provider name. If unset or empty, fails safely.
     SMS_PROVIDER = os.environ.get("SMS_PROVIDER", "").strip().lower()
 
-    # ---- SMTP settings for OTP / guardian tracking mails ----
-    # Fill these in with real credentials before going live.
+    # ---- Email delivery settings (Resend HTTPS API for Render + SMTP for local) ----
+    # On Render Free, outbound SMTP ports are often blocked/stalled; set RESEND_API_KEY
+    # to send via HTTPS (port 443). When RESEND_API_KEY is empty, SMTP is used.
+    RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
+    RESEND_FROM_EMAIL = os.environ.get("RESEND_FROM_EMAIL", "onboarding@resend.dev").strip()
+    EMAIL_REQUEST_TIMEOUT = float(os.environ.get("EMAIL_REQUEST_TIMEOUT", "6"))
+    SMTP_TIMEOUT_SECONDS = float(os.environ.get("SMTP_TIMEOUT_SECONDS", "6"))
+
+    # ---- SMTP settings for local OTP / guardian tracking mails ----
     # For Gmail: turn on 2FA and create an "App Password" - normal password will not work.
-    MAIL_SERVER = os.environ.get("MAIL_SERVER", "smtp.gmail.com")
+    MAIL_SERVER = os.environ.get("MAIL_SERVER", "smtp.gmail.com").strip()
     MAIL_PORT = int(os.environ.get("MAIL_PORT", 587))
-    MAIL_USE_TLS = True
-    MAIL_USERNAME = os.environ.get("MAIL_USERNAME", "baavanaarvapalli20@gmail.com")
-    MAIL_PASSWORD = os.environ.get("MAIL_PASSWORD", "jeae pwcu dzje yoxv")
-    MAIL_SENDER_NAME = "Vijayawada Cabs"
+    MAIL_USE_TLS = os.environ.get("MAIL_USE_TLS", "true").strip().lower() in ("true", "1", "yes")
+    MAIL_USE_SSL = os.environ.get("MAIL_USE_SSL", "false").strip().lower() in ("true", "1", "yes")
+    MAIL_USERNAME = os.environ.get("MAIL_USERNAME", "").strip()
+    MAIL_PASSWORD = os.environ.get("MAIL_PASSWORD", "").strip()
+    MAIL_SENDER_NAME = os.environ.get("MAIL_SENDER_NAME", "Vijayawada Cabs").strip()
 
     # ---- Ollama local LLM chatbot ----
     OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/generate")
     OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2")
 
     # ---- OpenRouteService (Accurate road routing + distance) ----
-    OPENROUTESERVICE_API_KEY = os.environ.get(
-        "OPENROUTESERVICE_API_KEY",
-        "eyJvcmciOiI1YjNjZTM1OTc4NTExMTAwMDFjZjYyNDgiLCJpZCI6ImY0Y2IyMDVjYTliODQwY2RhMmQ5NjRkMWY5YzA0YzRjIiwiaCI6Im11cm11cjY0In0=",
-    )
+    OPENROUTESERVICE_API_KEY = os.environ.get("OPENROUTESERVICE_API_KEY", "")
 
     # ---- Road-distance routing (OSRM fallback) ----
     # Free, no-API-key routing service used as fallback when ORS is unreachable.
@@ -225,4 +241,4 @@ class Config:
     COMPETITOR_BASE = {"ola": 30, "uber": 35, "rapido": 20}
 
     ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@vijayawadacabs.local")
-    ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "Admin@123")
+    ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")

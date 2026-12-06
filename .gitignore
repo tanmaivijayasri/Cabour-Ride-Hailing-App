@@ -7,7 +7,9 @@ instance/
 *firebase-service-account*.json
 *.key
 *.pem
-.env
-.venv
+.env*
+.venv*
+.venv-migrate/
+*backup*/
 env/
 venv/

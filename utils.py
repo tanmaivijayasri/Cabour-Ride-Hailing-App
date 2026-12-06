@@ -275,24 +275,100 @@ def verify_hashed_otp(stored_hash: str, candidate_code: str, secret_key: str) ->
     return hmac.compare_digest(stored_hash, candidate_hash)
 
 
-def send_email(config, to_email, subject, body_html):
-    """Send an HTML email using SMTP settings from config.
-    Returns (ok: bool, error: str|None)."""
+def _cfg_get(config, key, default=""):
+    """Read a setting from either a Flask app.config mapping or a Config class."""
+    if isinstance(config, dict):
+        return config.get(key, default)
+    return getattr(config, key, default)
+
+
+def _send_via_resend(config, to_email, subject, body_html, api_key):
+    """Send an HTML email via Resend's HTTPS API with a strict timeout."""
+    sender_name = str(_cfg_get(config, "MAIL_SENDER_NAME", "Vijayawada Cabs") or "Vijayawada Cabs").strip()
+    from_email = str(
+        _cfg_get(config, "RESEND_FROM_EMAIL", "")
+        or _cfg_get(config, "MAIL_USERNAME", "")
+        or "onboarding@resend.dev"
+    ).strip()
+    from_header = from_email if "<" in from_email else f"{sender_name} <{from_email}>"
+    timeout = float(_cfg_get(config, "EMAIL_REQUEST_TIMEOUT", 6) or 6)
+
+    try:
+        resp = requests.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "from": from_header,
+                "to": [to_email],
+                "subject": subject,
+                "html": body_html,
+            },
+            timeout=timeout,
+        )
+        if 200 <= resp.status_code < 300:
+            return True, None
+        try:
+            err_payload = resp.json()
+            err_msg = err_payload.get("message") or err_payload.get("error") or resp.text
+        except Exception:
+            err_msg = resp.text or f"HTTP {resp.status_code}"
+        return False, f"Resend API error ({resp.status_code}): {err_msg}"
+    except requests.Timeout:
+        return False, f"Resend API request timed out after {timeout:.0f}s."
+    except requests.RequestException as exc:
+        return False, f"Resend API request failed: {exc}"
+
+
+def _send_via_smtp(config, to_email, subject, body_html):
+    """Send an HTML email via SMTP with a strict socket timeout (for local testing)."""
+    mail_server = str(_cfg_get(config, "MAIL_SERVER", "") or "").strip()
+    mail_port = int(_cfg_get(config, "MAIL_PORT", 587) or 587)
+    mail_user = str(_cfg_get(config, "MAIL_USERNAME", "") or "").strip()
+    mail_password = str(_cfg_get(config, "MAIL_PASSWORD", "") or "").strip()
+    sender_name = str(_cfg_get(config, "MAIL_SENDER_NAME", "Vijayawada Cabs") or "Vijayawada Cabs").strip()
+    use_tls = bool(_cfg_get(config, "MAIL_USE_TLS", True))
+    use_ssl = bool(_cfg_get(config, "MAIL_USE_SSL", False)) or mail_port == 465
+    timeout = float(_cfg_get(config, "SMTP_TIMEOUT_SECONDS", 6) or 6)
+
+    if not mail_server or not mail_user or not mail_password:
+        return False, "Email delivery is not configured (set RESEND_API_KEY or MAIL_USERNAME/MAIL_PASSWORD)."
+
     try:
         msg = MIMEText(body_html, "html")
         msg["Subject"] = subject
-        msg["From"] = f"{config.MAIL_SENDER_NAME} <{config.MAIL_USERNAME}>"
+        msg["From"] = f"{sender_name} <{mail_user}>"
         msg["To"] = to_email
 
-        with smtplib.SMTP(config.MAIL_SERVER, config.MAIL_PORT) as server:
-            server.ehlo()
-            if config.MAIL_USE_TLS:
-                server.starttls()
-            server.login(config.MAIL_USERNAME, config.MAIL_PASSWORD)
-            server.sendmail(config.MAIL_USERNAME, [to_email], msg.as_string())
+        if use_ssl:
+            with smtplib.SMTP_SSL(mail_server, mail_port, timeout=timeout) as server:
+                server.ehlo()
+                server.login(mail_user, mail_password)
+                server.sendmail(mail_user, [to_email], msg.as_string())
+        else:
+            with smtplib.SMTP(mail_server, mail_port, timeout=timeout) as server:
+                server.ehlo()
+                if use_tls:
+                    server.starttls()
+                    server.ehlo()
+                server.login(mail_user, mail_password)
+                server.sendmail(mail_user, [to_email], msg.as_string())
         return True, None
+    except TimeoutError:
+        return False, f"SMTP connection timed out after {timeout:.0f}s."
     except Exception as exc:
         return False, str(exc)
+
+
+def send_email(config, to_email, subject, body_html):
+    """Send an HTML email via Resend HTTPS API (when configured) or SMTP with timeout.
+    Returns (ok: bool, error: str|None)."""
+    resend_api_key = str(_cfg_get(config, "RESEND_API_KEY", "") or "").strip()
+    if resend_api_key:
+        return _send_via_resend(config, to_email, subject, body_html, resend_api_key)
+    return _send_via_smtp(config, to_email, subject, body_html)
 
 
 def new_tracking_token():

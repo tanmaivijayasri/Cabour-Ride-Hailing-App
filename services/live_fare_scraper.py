@@ -5,6 +5,7 @@ web requests and intelligent caching. Fallback to rate heuristics when external
 endpoints are unavailable or rate-limited.
 """
 
+import os
 import time
 import requests
 from typing import Dict, Any, Optional
@@ -12,6 +13,8 @@ from typing import Dict, Any, Optional
 # In-memory cache for route fare quotes: key -> (timestamp, data)
 _FARE_CACHE: Dict[str, Any] = {}
 CACHE_TTL_SECONDS = 180  # 3 minutes cache to avoid rate limits
+
+OLA_APP_TOKEN = os.environ.get("OLA_APP_TOKEN", "")
 
 
 def _cache_key(pickup_lat: float, pickup_lng: float, drop_lat: float, drop_lng: float, vehicle_type: str) -> str:
@@ -33,10 +36,10 @@ def fetch_uber_estimate(pickup_lat: float, pickup_lng: float, drop_lat: float, d
         return None
 
 
-OLA_APP_TOKEN = "fd5d6121212f12ff12f12f1f12f1f12fa"
-
 def fetch_ola_estimate(pickup_lat: float, pickup_lng: float, drop_lat: float, drop_lng: float, vehicle_type: str) -> Optional[Dict[str, Any]]:
     """Fetch live price estimate from Ola Rides API (Auto, Bike, Cab)."""
+    if not OLA_APP_TOKEN:
+        return None
     try:
         # Category mapping for Ola API
         category_map = {

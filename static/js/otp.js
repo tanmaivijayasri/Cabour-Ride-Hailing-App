@@ -5,6 +5,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const alertBox = document.getElementById('ajax-alert');
   const devCard = document.getElementById('dev-otp-card');
   const devDisplay = document.getElementById('dev-otp-display');
+  const screenStatus = document.getElementById('screen-otp-status');
   const codeInput = document.getElementById('code');
 
   let countdown = parseInt(config.initialCooldown || 0, 10);
@@ -18,6 +19,10 @@ document.addEventListener('DOMContentLoaded', () => {
       alertBox.style.background = '#fef2f2';
       alertBox.style.color = '#991b1b';
       alertBox.style.border = '1px solid #fecaca';
+    } else if (type === 'warning') {
+      alertBox.style.background = '#fffbeb';
+      alertBox.style.color = '#92400e';
+      alertBox.style.border = '1px solid #fde68a';
     } else if (type === 'success') {
       alertBox.style.background = '#f0fdf4';
       alertBox.style.color = '#166534';
@@ -84,14 +89,40 @@ document.addEventListener('DOMContentLoaded', () => {
           })
         });
 
-        const data = await resp.json();
+        const rawText = await resp.text();
+        let data = null;
+        if (rawText) {
+          try {
+            data = JSON.parse(rawText);
+          } catch (_) {
+            data = null;
+          }
+        }
+
+        if (!data || typeof data !== 'object') {
+          const statusLabel = resp.status ? ` (HTTP ${resp.status})` : '';
+          showAlert(
+            `Server returned a non-JSON response${statusLabel}. Please wait a moment and try again.`,
+            'danger'
+          );
+          resendBtn.disabled = false;
+          if (timerSpan) timerSpan.textContent = '';
+          return;
+        }
 
         if (resp.ok && data.ok) {
-          showAlert(data.message || 'New OTP generated.', 'success');
+          const alertType = data.email_sent === false ? 'warning' : 'success';
+          showAlert(data.message || 'New OTP generated.', alertType);
           startCountdown(data.cooldown_seconds || 45);
 
-          if (config.devMode && data.dev_otp) {
-            if (devDisplay) devDisplay.textContent = data.dev_otp;
+          const screenOtp = data.screen_otp || data.dev_otp;
+          if ((config.showOnScreen || config.devMode) && screenOtp) {
+            if (devDisplay) devDisplay.textContent = screenOtp;
+            if (screenStatus) {
+              screenStatus.textContent = data.email_sent === false
+                ? `Email delivery unavailable (${data.email_error || 'error'}). Use this OTP on screen to verify.`
+                : 'This same OTP has also been sent to your registered email.';
+            }
             if (devCard) devCard.style.display = 'block';
           }
           if (codeInput) {
@@ -99,7 +130,7 @@ document.addEventListener('DOMContentLoaded', () => {
             codeInput.focus();
           }
         } else {
-          showAlert(data.error || 'Failed to resend OTP.', 'danger');
+          showAlert(data.error || `Failed to resend OTP (HTTP ${resp.status}).`, 'danger');
           if (data.cooldown_remaining) {
             startCountdown(data.cooldown_remaining);
           } else {
