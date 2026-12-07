@@ -23,6 +23,17 @@ from services.fcm_service import (
     notify_ride_requested, notify_ride_accepted, notify_ride_started,
     notify_ride_completed, notify_sos_alert, is_fcm_configured
 )
+from services.voice_service import (
+    LOCATION_ALIASES,
+    build_gemini_system_instruction,
+    build_ollama_voice_reply,
+    extract_ride_slots,
+    get_gemini_tool_declarations,
+    match_location,
+    mint_gemini_ephemeral_token,
+    normalize_vehicle_type,
+    resolve_language,
+)
 
 app = Flask(__name__)
 app.config.from_object(Config)
@@ -664,7 +675,11 @@ def upload_video(kind):
     folder = os.path.join(app.config["UPLOAD_FOLDER"], subdir)
     os.makedirs(folder, exist_ok=True)
 
-    filename = f"{kind}_{session['account_id']}_{int(datetime.utcnow().timestamp())}.webm"
+    orig_name = (blob.filename or "").lower()
+    mime = (blob.mimetype or "").lower()
+    ext = ".mp4" if (orig_name.endswith(".mp4") or "mp4" in mime) else ".webm"
+
+    filename = f"{kind}_{session['account_id']}_{int(datetime.utcnow().timestamp())}{ext}"
     path = os.path.join(folder, filename)
     blob.save(path)
 
@@ -1478,7 +1493,7 @@ def _rides_to_csv(rides, filename):
 
 
 # --------------------------------------------------------------------------
-# Chatbot (Ollama / llama3.2, running locally)
+# Chatbot (Ollama / llama3.2, running locally) + Voice Ride-Booking APIs
 # --------------------------------------------------------------------------
 SYSTEM_PROMPT = (
     "You are the in-app help assistant for 'Vijayawada Cabs', a cab-booking web app "
@@ -1489,32 +1504,453 @@ SYSTEM_PROMPT = (
 )
 
 
+def _voice_eligibility(acc):
+    """Return (logged_in, approved_rider, reason_or_none)."""
+    if not acc:
+        return False, False, "Please log in first to use voice ride booking."
+    if acc.removed or acc.role != "user" or acc.status != "approved":
+        return (
+            True,
+            False,
+            "Only admin-approved rider accounts can use live voice ride booking.",
+        )
+    return True, True, None
+
+
+def _validate_pre_ride_video_path(account_id, raw_path):
+    """Safely verify an uploaded ride_pre video path belongs to this rider and exists."""
+    if not raw_path or not isinstance(raw_path, str):
+        return None, "Please record and attach your short pre-ride verification video."
+    norm = raw_path.strip().replace("\\", "/")
+    if ".." in norm or norm.startswith("/") or ":" in norm:
+        return None, "Invalid pre-ride verification video path."
+    expected_prefix = f"uploads/videos/rides/ride_pre_{account_id}_"
+    if not norm.startswith(expected_prefix) or not (norm.endswith(".webm") or norm.endswith(".mp4")):
+        return None, "Pre-ride verification video must be uploaded from your account first."
+
+    rel_under_uploads = norm[len("uploads/"):]
+    rides_dir = os.path.realpath(os.path.join(app.config["UPLOAD_FOLDER"], "videos", "rides"))
+    full_path = os.path.realpath(os.path.join(app.config["UPLOAD_FOLDER"], rel_under_uploads))
+    if not full_path.startswith(rides_dir + os.sep):
+        return None, "Invalid pre-ride verification video location."
+    if not os.path.isfile(full_path) or os.path.getsize(full_path) <= 0:
+        return None, "Pre-ride verification video file was not found. Please record again."
+    return norm, None
+
+
+def _compute_voice_quote(pickup_loc, drop_loc, vehicle_type="car"):
+    """Compute distance, duration, fare, and competitor comparison for two AllowedLocation rows."""
+    vtype = normalize_vehicle_type(vehicle_type, default="car")
+    distance, duration_min, distance_source = road_distance_km(
+        pickup_loc.latitude,
+        pickup_loc.longitude,
+        drop_loc.latitude,
+        drop_loc.longitude,
+        Config,
+        pickup_name=pickup_loc.name,
+        drop_name=drop_loc.name,
+    )
+    ours, competitors, _demand_info = build_price_comparison(
+        distance,
+        vtype,
+        Config,
+        pickup_location=pickup_loc,
+        duration_min=duration_min,
+    )
+    all_fares = {}
+    for vt in ("bike", "auto", "car"):
+        vt_fare, _, _ = build_price_comparison(
+            distance,
+            vt,
+            Config,
+            pickup_location=pickup_loc,
+            duration_min=duration_min,
+        )
+        all_fares[vt] = vt_fare
+    return {
+        "pickup": pickup_loc.name,
+        "drop": drop_loc.name,
+        "pickup_id": pickup_loc.id,
+        "drop_id": drop_loc.id,
+        "vehicle_type": vtype,
+        "distance_km": distance,
+        "duration_min": duration_min,
+        "distance_source": distance_source,
+        "fare": ours,
+        "all_fares": all_fares,
+        "competitors": competitors,
+    }
+
+
 @app.route("/chat", methods=["POST"])
 def chat():
-    message = request.json.get("message", "").strip()
+    data = request.get_json(silent=True) or {}
+    message = (data.get("message") or "").strip()
+    preferred_lang = (data.get("language") or "auto").strip().lower()
+    lang = resolve_language(message, preferred_lang)
+
     if not message:
-        return jsonify({"reply": "Please type a question."})
+        return jsonify({
+            "reply": "దయచేసి మీ ప్రశ్నను టైప్ చేయండి." if lang == "te" else "Please type a question.",
+            "language": lang,
+        })
+
+    if lang == "te":
+        sys_prompt = (
+            f"{SYSTEM_PROMPT} IMPORTANT: Reply ONLY in clear, natural Telugu (తెలుగు) script."
+        )
+    else:
+        sys_prompt = SYSTEM_PROMPT
 
     try:
         resp = requests.post(
             Config.OLLAMA_URL,
             json={
                 "model": Config.OLLAMA_MODEL,
-                "prompt": f"{SYSTEM_PROMPT}\n\nUser: {message}\nAssistant:",
+                "prompt": f"{sys_prompt}\n\nUser: {message}\nAssistant:",
                 "stream": False,
             },
             timeout=30,
         )
         resp.raise_for_status()
         reply = resp.json().get("response", "").strip()
-        return jsonify({"reply": reply or "Sorry, I couldn't come up with a reply."})
+        fallback_empty = "క్షమించండి, ప్రస్తుతం సమాధానం ఇవ్వలేకపోయాను." if lang == "te" else "Sorry, I couldn't come up with a reply."
+        return jsonify({"reply": reply or fallback_empty, "language": lang})
     except requests.exceptions.ConnectionError:
-        return jsonify({
-            "reply": "The help assistant is offline right now. Make sure Ollama is running "
-                     "locally with `ollama run llama3.2` and try again."
-        })
+        offline_msg = (
+            "హెల్ప్ అసిస్టెంట్ ప్రస్తుతం ఆఫ్‌లైన్‌లో ఉంది. లోకల్‌గా `ollama run llama3.2` నడుపుతున్నారని నిర్ధారించుకోండి."
+            if lang == "te"
+            else "The help assistant is offline right now. Make sure Ollama is running locally with `ollama run llama3.2` and try again."
+        )
+        return jsonify({"reply": offline_msg, "language": lang})
     except Exception as exc:
-        return jsonify({"reply": f"The help assistant hit an error: {exc}"})
+        return jsonify({"reply": f"The help assistant hit an error: {exc}", "language": lang})
+
+
+@app.route("/api/voice/config", methods=["GET"])
+def api_voice_config():
+    """Return login/approval status, Gemini readiness, and approved Vijayawada locations."""
+    acc = current_account()
+    logged_in, approved_rider, reason = _voice_eligibility(acc)
+    locations = AllowedLocation.query.order_by(AllowedLocation.name).all()
+    gemini_configured = bool((Config.GEMINI_API_KEY or "").strip())
+    show_on_screen = bool(app.config.get("OTP_SHOW_ON_SCREEN", False))
+    booking_otp = session.get("booking_screen_otp") if (approved_rider and show_on_screen) else None
+
+    return jsonify({
+        "ok": True,
+        "logged_in": logged_in,
+        "approved": approved_rider,
+        "eligible_for_live_voice": bool(logged_in and approved_rider),
+        "ineligible_reason": reason,
+        "role": acc.role if acc else None,
+        "account_status": acc.status if acc else None,
+        "user": {
+            "id": acc.id,
+            "name": acc.name,
+            "email": acc.email,
+            "status": acc.status,
+        } if acc else None,
+        "gemini_configured": gemini_configured,
+        "gemini_model": Config.GEMINI_LIVE_MODEL,
+        "ollama_model": Config.OLLAMA_MODEL,
+        "otp_show_on_screen": show_on_screen,
+        "booking_screen_otp": booking_otp,
+        "vehicles": [
+            {"id": "bike", "label": "Bike", "telugu": "బైక్"},
+            {"id": "auto", "label": "Auto", "telugu": "ఆటో"},
+            {"id": "car", "label": "Car", "telugu": "కారు"},
+        ],
+        "locations": [
+            {
+                "id": loc.id,
+                "name": loc.name,
+                "latitude": loc.latitude,
+                "longitude": loc.longitude,
+                "aliases": [
+                    a for a in LOCATION_ALIASES.get(loc.name, ())
+                    if any("\u0C00" <= ch <= "\u0C7F" for ch in a)
+                ][:3],
+            }
+            for loc in locations
+        ],
+    }), 200
+
+
+@app.route("/api/voice/token", methods=["POST"])
+def api_voice_token():
+    """Mint a short-lived single-use Gemini Live ephemeral token for approved logged-in riders."""
+    acc = current_account()
+    logged_in, approved_rider, reason = _voice_eligibility(acc)
+    if not logged_in:
+        return jsonify({
+            "ok": False,
+            "eligible": False,
+            "fallback": "ollama",
+            "error": reason,
+        }), 401
+    if not approved_rider:
+        return jsonify({
+            "ok": False,
+            "eligible": False,
+            "fallback": "ollama",
+            "error": reason,
+        }), 403
+
+    data = request.get_json(silent=True) or {}
+    preferred_lang = (data.get("language") or "auto").strip().lower()
+    if preferred_lang not in ("auto", "en", "te"):
+        preferred_lang = "auto"
+
+    api_key = (os.environ.get("GEMINI_API_KEY") or Config.GEMINI_API_KEY or "").strip()
+    model = (Config.GEMINI_LIVE_MODEL or "gemini-2.5-flash-native-audio-preview-12-2025").strip()
+
+    ok, result, status_code = mint_gemini_ephemeral_token(
+        api_key=api_key,
+        model=model,
+        ttl_minutes=Config.GEMINI_EPHEMERAL_TTL_MINUTES,
+        new_session_ttl_minutes=Config.GEMINI_NEW_SESSION_TTL_MINUTES,
+    )
+    if not ok:
+        return jsonify(result), status_code
+
+    locations = AllowedLocation.query.order_by(AllowedLocation.name).all()
+    result["system_instruction"] = build_gemini_system_instruction(locations, preferred_lang=preferred_lang)
+    result["tools"] = get_gemini_tool_declarations()
+    result["language"] = preferred_lang
+    return jsonify(result), 200
+
+
+@app.route("/api/voice/quote", methods=["POST"])
+def api_voice_quote():
+    """Fuzzy-match English/Telugu pickup & drop against AllowedLocation and calculate road fare."""
+    data = request.get_json(silent=True) or {}
+    pickup_raw = (data.get("pickup") or data.get("pickup_name") or "").strip()
+    drop_raw = (data.get("drop") or data.get("drop_name") or "").strip()
+    vehicle_raw = (data.get("vehicle_type") or "car").strip()
+
+    locations = AllowedLocation.query.order_by(AllowedLocation.name).all()
+    pickup_loc, p_sugg = match_location(pickup_raw, locations)
+    drop_loc, d_sugg = match_location(drop_raw, locations)
+
+    if not pickup_loc:
+        return jsonify({
+            "ok": False,
+            "field": "pickup",
+            "error": f"Could not match pickup '{pickup_raw}' to an approved Vijayawada location.",
+            "suggestions": p_sugg,
+        }), 400
+    if not drop_loc:
+        return jsonify({
+            "ok": False,
+            "field": "drop",
+            "error": f"Could not match drop '{drop_raw}' to an approved Vijayawada location.",
+            "suggestions": d_sugg,
+        }), 400
+    if pickup_loc.id == drop_loc.id:
+        return jsonify({
+            "ok": False,
+            "error": "Pickup and drop must be two different approved locations.",
+        }), 400
+
+    quote = _compute_voice_quote(pickup_loc, drop_loc, vehicle_raw)
+    quote["ok"] = True
+    return jsonify(quote), 200
+
+
+@app.route("/api/voice/send-otp", methods=["POST"])
+def api_voice_send_otp():
+    """Send 6-digit booking OTP to the logged-in approved rider's registered email."""
+    acc = current_account()
+    logged_in, approved_rider, reason = _voice_eligibility(acc)
+    if not logged_in:
+        return jsonify({"ok": False, "error": reason}), 401
+    if not approved_rider:
+        return jsonify({"ok": False, "error": reason}), 403
+
+    ok, resp, status_code = issue_email_otp(acc.id, purpose="booking", is_resend=True)
+    if ok:
+        _store_otp_session(acc.id, "booking", resp)
+    return jsonify(resp), status_code
+
+
+@app.route("/api/voice/book", methods=["POST"])
+def api_voice_book():
+    """Verify OTP, approved pickup/drop, vehicle type, and pre-ride video before creating a ride."""
+    acc = current_account()
+    logged_in, approved_rider, reason = _voice_eligibility(acc)
+    if not logged_in:
+        return jsonify({"ok": False, "error": reason}), 401
+    if not approved_rider:
+        return jsonify({"ok": False, "error": reason}), 403
+
+    data = request.get_json(silent=True) or {}
+    pickup_raw = (data.get("pickup") or data.get("pickup_name") or "").strip()
+    drop_raw = (data.get("drop") or data.get("drop_name") or "").strip()
+    raw_vehicle = (data.get("vehicle_type") or "").strip()
+    if not raw_vehicle:
+        return jsonify({
+            "ok": False,
+            "error": "Please choose a vehicle type: Bike, Auto, or Car.",
+        }), 400
+    vehicle_type = normalize_vehicle_type(raw_vehicle, default="")
+    if vehicle_type not in ("bike", "auto", "car"):
+        return jsonify({
+            "ok": False,
+            "error": "Invalid vehicle type. Choose Bike, Auto, or Car.",
+        }), 400
+    otp_code = "".join(ch for ch in str(data.get("otp") or "") if ch.isdigit())
+    video_path_raw = data.get("video_path") or ""
+    guardian_email = (data.get("guardian_email") or "").strip()
+
+    locations = AllowedLocation.query.order_by(AllowedLocation.name).all()
+    pickup_loc, p_sugg = match_location(pickup_raw, locations)
+    drop_loc, d_sugg = match_location(drop_raw, locations)
+
+    if not pickup_loc or not drop_loc or pickup_loc.id == drop_loc.id:
+        return jsonify({
+            "ok": False,
+            "error": "Pickup and drop must be two different admin-approved Vijayawada locations.",
+            "pickup_suggestions": p_sugg if not pickup_loc else [],
+            "drop_suggestions": d_sugg if not drop_loc else [],
+        }), 400
+
+    safe_video_path, video_err = _validate_pre_ride_video_path(acc.id, video_path_raw)
+    if video_err:
+        return jsonify({"ok": False, "error": video_err, "needs_video": True}), 400
+
+    otp_ok, otp_msg, otp_status = verify_email_otp(acc.id, otp_code, purpose="booking", consume=False)
+    if not otp_ok:
+        if otp_status in (404, 410, 429, 403):
+            _clear_otp_session("booking")
+        return jsonify({"ok": False, "error": otp_msg}), otp_status
+
+    consumed_ok, consumed_msg, consumed_status = verify_email_otp(
+        acc.id, otp_code, purpose="booking", consume=True
+    )
+    if not consumed_ok:
+        return jsonify({"ok": False, "error": consumed_msg}), consumed_status
+
+    _clear_otp_session("booking")
+
+    quote = _compute_voice_quote(pickup_loc, drop_loc, vehicle_type)
+    ride = Ride(
+        ride_code=Ride.new_code(),
+        user_id=acc.id,
+        pickup=pickup_loc.name,
+        drop=drop_loc.name,
+        vehicle_type=vehicle_type,
+        guardian_email=guardian_email or None,
+        tracking_token=new_tracking_token(),
+        pre_ride_video_path=safe_video_path,
+        fare=quote["fare"],
+        status="requested",
+    )
+    db.session.add(ride)
+    db.session.commit()
+
+    try:
+        notify_ride_requested(ride)
+    except Exception as exc:
+        app.logger.warning(f"FCM notify_ride_requested error (voice book): {exc}")
+
+    guardian_warning = None
+    if guardian_email:
+        tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
+        body = f"""
+        <p>Hello,</p>
+        <p>{acc.name} has started a cab ride booked through Vijayawada Cabs.</p>
+        <p><b>Pickup:</b> {pickup_loc.name}<br><b>Drop:</b> {drop_loc.name}<br>
+           <b>Ride ID:</b> {ride.ride_code}</p>
+        <p>Track the ride live here: <a href="{tracking_url}">{tracking_url}</a></p>
+        """
+        mail_ok, mail_err = send_email(
+            Config, guardian_email, "Live tracking link for a Vijayawada Cabs ride", body
+        )
+        if not mail_ok:
+            guardian_warning = mail_err
+
+    return jsonify({
+        "ok": True,
+        "ride_id": ride.id,
+        "ride_code": ride.ride_code,
+        "pickup": ride.pickup,
+        "drop": ride.drop,
+        "vehicle_type": ride.vehicle_type,
+        "fare": ride.fare,
+        "distance_km": quote["distance_km"],
+        "duration_min": quote["duration_min"],
+        "status": ride.status,
+        "tracking_url": url_for("user_ride_detail", ride_id=ride.id),
+        "guardian_warning": guardian_warning,
+        "message": f"Ride booked! Ride ID {ride.ride_code} — waiting for a captain to accept.",
+    }), 201
+
+
+@app.route("/api/voice/ollama-assist", methods=["POST"])
+def api_voice_ollama_assist():
+    """Fallback voice assistant: deterministic EN/TE slot extraction + quoting + Ollama reply."""
+    data = request.get_json(silent=True) or {}
+    message = (data.get("message") or "").strip()
+    preferred_lang = (data.get("language") or "auto").strip().lower()
+    if preferred_lang not in ("auto", "en", "te"):
+        preferred_lang = "auto"
+
+    lang = resolve_language(message, preferred_lang)
+    if not message:
+        return jsonify({
+            "ok": False,
+            "language": lang,
+            "tts_lang": "te-IN" if lang == "te" else "en-IN",
+            "error": "Please speak or type a message.",
+        }), 400
+
+    locations = AllowedLocation.query.order_by(AllowedLocation.name).all()
+    current_draft = data.get("draft") if isinstance(data.get("draft"), dict) else {}
+    slots = extract_ride_slots(message, locations, current_draft=current_draft)
+
+    quote_data = None
+    if slots.get("pickup") and slots.get("drop") and slots["pickup"] != slots["drop"]:
+        p_loc, _ = match_location(slots["pickup"], locations)
+        d_loc, _ = match_location(slots["drop"], locations)
+        if p_loc and d_loc and p_loc.id != d_loc.id:
+            quote_data = _compute_voice_quote(p_loc, d_loc, slots.get("vehicle_type") or "car")
+
+    suggested_action = None
+    if slots["intent"] in ("get_locations", "send_otp", "open_video_recorder", "confirm_booking"):
+        suggested_action = slots["intent"]
+
+    reply = build_ollama_voice_reply(
+        message=message,
+        lang=lang,
+        slots=slots,
+        quote_data=quote_data,
+        suggested_action=suggested_action,
+        locations=locations,
+        ollama_url=Config.OLLAMA_URL,
+        ollama_model=Config.OLLAMA_MODEL,
+    )
+
+    draft_out = {
+        "pickup": slots.get("pickup"),
+        "drop": slots.get("drop"),
+        "vehicle_type": slots.get("vehicle_type") or "",
+        "otp": slots.get("otp"),
+        "fare": (quote_data["fare"] if (quote_data and slots.get("vehicle_type")) else current_draft.get("fare")),
+        "distance_km": quote_data["distance_km"] if quote_data else current_draft.get("distance_km"),
+        "duration_min": quote_data["duration_min"] if quote_data else current_draft.get("duration_min"),
+    }
+
+    return jsonify({
+        "ok": True,
+        "language": lang,
+        "tts_lang": "te-IN" if lang == "te" else "en-IN",
+        "reply": reply,
+        "draft": draft_out,
+        "quote": quote_data,
+        "suggested_action": suggested_action,
+        "locations": [loc.name for loc in locations] if suggested_action == "get_locations" else None,
+    }), 200
 
 
 if __name__ == "__main__":

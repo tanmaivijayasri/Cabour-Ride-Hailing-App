@@ -71,21 +71,86 @@
   </div>
 </footer>
 
-<!-- Floating help chatbot (Ollama / llama3.2) -->
+<!-- Floating help & voice ride-booking assistant -->
 <div id="chat-widget">
-  <button id="chat-toggle" aria-label="Open help chat">
-    <svg viewBox="0 0 24 24" width="26" height="26"><path fill="currentColor" d="M12 2C6.48 2 2 5.94 2 10.8c0 2.73 1.44 5.16 3.69 6.78-.12.99-.5 2.35-1.4 3.85 1.87-.24 3.53-1.05 4.83-1.99A11.6 11.6 0 0 0 12 19.6c5.52 0 10-3.94 10-8.8S17.52 2 12 2Z"/></svg>
-  </button>
+  <div class="vc-fab-row">
+    <button id="vc-fab-mic" type="button" aria-label="Start Voice Ride Assistant" title="Voice Ride Assistant (EN / తెలుగు)">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a1 1 0 1 0-2 0 3 3 0 0 1-6 0 1 1 0 1 0-2 0 5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1A5 5 0 0 0 17 11Z"/></svg>
+    </button>
+    <button id="chat-toggle" aria-label="Open VC Assistant">
+      <svg viewBox="0 0 24 24" width="26" height="26"><path fill="currentColor" d="M12 2C6.48 2 2 5.94 2 10.8c0 2.73 1.44 5.16 3.69 6.78-.12.99-.5 2.35-1.4 3.85 1.87-.24 3.53-1.05 4.83-1.99A11.6 11.6 0 0 0 12 19.6c5.52 0 10-3.94 10-8.8S17.52 2 12 2Z"/></svg>
+    </button>
+  </div>
   <div id="chat-panel">
     <div class="chat-head">
-      <span>Ask VC Assistant</span>
-      <button id="chat-close">&times;</button>
+      <div class="chat-head-title">
+        <span>VC Assistant</span>
+        <span id="vc-mode-badge" class="vc-badge">Text</span>
+      </div>
+      <div class="chat-head-actions">
+        <select id="vc-lang-select" class="vc-lang-select" aria-label="Assistant language">
+          <option value="auto">Auto (EN/తెలుగు)</option>
+          <option value="en">English</option>
+          <option value="te">తెలుగు</option>
+        </select>
+        <button type="button" id="vc-voice-btn" class="vc-voice-btn" title="Start or stop voice assistant">
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a1 1 0 1 0-2 0 3 3 0 0 1-6 0 1 1 0 1 0-2 0 5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1A5 5 0 0 0 17 11Z"/></svg>
+          <span>Voice</span>
+        </button>
+        <button type="button" id="chat-close" aria-label="Close assistant">&times;</button>
+      </div>
     </div>
+
+    <div id="vc-voice-bar" class="vc-voice-bar" hidden>
+      <span id="vc-voice-dot" class="vc-dot"></span>
+      <span id="vc-voice-status">Ready</span>
+      <button type="button" id="vc-draft-toggle" class="vc-mini-btn">Ride Draft</button>
+    </div>
+
+    <div id="vc-ride-draft" class="vc-draft-card" hidden>
+      <div class="vc-draft-head">
+        <strong>🚕 Ride Draft</strong>
+        <span id="vc-draft-fare" class="vc-draft-fare">Select route</span>
+      </div>
+      <div class="vc-draft-grid">
+        <select id="vc-draft-pickup" aria-label="Pickup location">
+          <option value="">Pickup location...</option>
+        </select>
+        <select id="vc-draft-drop" aria-label="Drop location">
+          <option value="">Drop location...</option>
+        </select>
+      </div>
+      <div class="vc-draft-row">
+        <select id="vc-draft-vehicle" aria-label="Vehicle type">
+          <option value="" selected>Vehicle...</option>
+          <option value="bike">Bike (బైక్)</option>
+          <option value="auto">Auto (ఆటో)</option>
+          <option value="car">Car (కారు)</option>
+        </select>
+        <button type="button" id="vc-draft-send-otp" class="vc-btn-outline">Send OTP</button>
+        <input type="text" id="vc-draft-otp" maxlength="6" inputmode="numeric" placeholder="6-digit OTP" aria-label="Booking OTP">
+      </div>
+      <div id="vc-draft-otp-hint" class="vc-draft-hint" hidden></div>
+
+      <div id="vc-draft-video-wrap" class="vc-draft-video">
+        <video id="vc-draft-cam" autoplay playsinline muted hidden></video>
+        <div class="vc-draft-video-actions">
+          <button type="button" id="vc-draft-rec-start" class="vc-btn-outline">● Record Video</button>
+          <button type="button" id="vc-draft-rec-stop" class="vc-btn-outline" hidden>■ Stop &amp; Attach</button>
+          <input type="file" id="vc-draft-video-file" accept="video/*" capture="user" hidden>
+          <span id="vc-draft-video-status" class="vc-video-status">Short pre-ride video required</span>
+        </div>
+      </div>
+
+      <button type="button" id="vc-draft-confirm" class="vc-btn-confirm">Confirm Booking</button>
+      <div id="vc-draft-msg" class="vc-draft-msg" hidden></div>
+    </div>
+
     <div id="chat-messages">
-      <div class="chat-msg bot">Hi! I'm the Vijayawada Cabs assistant (running on local llama3.2 via Ollama). Ask me how to register, book a ride, or anything about the app.</div>
+      <div class="chat-msg bot">Hi! I'm the Vijayawada Cabs assistant (Ollama llama3.2 + Voice Ride Booking in English &amp; తెలుగు). Tap 🎙️ Voice or type below.</div>
     </div>
     <form id="chat-form">
-      <input id="chat-input" type="text" placeholder="Type your question..." autocomplete="off">
+      <input id="chat-input" type="text" placeholder="Ask or book a ride (EN / తెలుగు)..." autocomplete="off">
       <button type="submit">Send</button>
     </form>
   </div>

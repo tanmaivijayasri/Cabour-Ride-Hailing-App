@@ -64,6 +64,15 @@ class Config:
     OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/generate")
     OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2")
 
+    # ---- Google Gemini Live API (Realtime Voice) ----
+    # Strictly backend-only: never hardcode or send this key to any client.
+    GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+    GEMINI_LIVE_MODEL = os.environ.get(
+        "GEMINI_LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025"
+    ).strip()
+    GEMINI_EPHEMERAL_TTL_MINUTES = int(os.environ.get("GEMINI_EPHEMERAL_TTL_MINUTES", 30))
+    GEMINI_NEW_SESSION_TTL_MINUTES = int(os.environ.get("GEMINI_NEW_SESSION_TTL_MINUTES", 2))
+
     # ---- OpenRouteService (Accurate road routing + distance) ----
     OPENROUTESERVICE_API_KEY = os.environ.get("OPENROUTESERVICE_API_KEY", "")
 
