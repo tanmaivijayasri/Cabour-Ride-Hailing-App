@@ -4,12 +4,13 @@
 <div class="auth-wrap">
   <div class="auth-card">
     <h2>Create your account</h2>
-    <p class="auth-sub">You'll verify your identity with a short video right after this.</p>
+    <p class="auth-sub">Riders &amp; captains verify identity with a short video; guardians verify via email OTP.</p>
 
     <form method="POST">
       <div class="role-toggle">
-        <label><input type="radio" name="role" value="user" checked><span>I need rides</span></label>
+        <label><input type="radio" name="role" value="user" {% if default_role != 'guardian' %}checked{% endif %}><span>I need rides</span></label>
         <label><input type="radio" name="role" value="captain"><span>I want to drive</span></label>
+        <label><input type="radio" name="role" value="guardian" {% if default_role == 'guardian' %}checked{% endif %}><span>I'm a Guardian</span></label>
       </div>
 
       <div class="field">
@@ -25,7 +26,7 @@
         <input id="phone" type="tel" name="phone" pattern="[6-9][0-9]{9}" maxlength="10" placeholder="10-digit mobile number" required>
         <div class="field-hint">Format: 10 digits, starting with 6, 7, 8 or 9.</div>
       </div>
-      <div class="field">
+      <div class="field" id="gender-field">
         <label for="gender">Gender</label>
         <select id="gender" name="gender" required>
           <option value="">Select</option>
@@ -39,10 +40,25 @@
         <input id="password" type="password" name="password" minlength="6" required>
       </div>
 
-      <button class="btn-block" type="submit">Continue to profile setup</button>
+      <button class="btn-block" type="submit">Continue to verification</button>
     </form>
 
     <p class="auth-switch">Already have an account? <a href="{{ url_for('login') }}">Log in</a></p>
   </div>
 </div>
+<script>
+  document.addEventListener("DOMContentLoaded", () => {
+    const radios = document.querySelectorAll('input[name="role"]');
+    const genderField = document.getElementById("gender-field");
+    const genderSelect = document.getElementById("gender");
+    function syncRole() {
+      const checked = document.querySelector('input[name="role"]:checked');
+      const isGuardian = checked && checked.value === "guardian";
+      if (genderField) genderField.style.display = isGuardian ? "none" : "block";
+      if (genderSelect) genderSelect.required = !isGuardian;
+    }
+    radios.forEach((r) => r.addEventListener("change", syncRole));
+    syncRole();
+  });
+</script>
 {% endblock %}

@@ -29,7 +29,12 @@
       <a href="{{ url_for('user_dashboard') }}">Dashboard</a>
       <a href="{{ url_for('price_compare') }}">Compare Prices</a>
       <a href="{{ url_for('book_cab') }}">Book a Cab</a>
+      <a href="{{ url_for('user_guardians') }}">Guardians</a>
       <a href="{{ url_for('user_history') }}">History</a>
+      <a class="btn-app-dl" href="{{ url_for('download_app') }}">📲 App</a>
+      <a class="btn-ghost" href="{{ url_for('logout') }}">Log out</a>
+    {% elif current_account.role == 'guardian' %}
+      <a href="{{ url_for('guardian_dashboard') }}">Guardian Dashboard</a>
       <a class="btn-app-dl" href="{{ url_for('download_app') }}">📲 App</a>
       <a class="btn-ghost" href="{{ url_for('logout') }}">Log out</a>
     {% elif current_account.role == 'captain' %}
@@ -40,6 +45,7 @@
       <a class="btn-ghost" href="{{ url_for('logout') }}">Log out</a>
     {% elif current_account.role == 'admin' %}
       <a href="{{ url_for('admin_dashboard') }}">Dashboard</a>
+      <a href="{{ url_for('admin_safety_dashboard') }}">Safety SOS</a>
       <a href="{{ url_for('admin_approvals') }}">Approvals</a>
       <a href="{{ url_for('admin_rides') }}">Rides</a>
       <a href="{{ url_for('admin_locations') }}">Locations</a>
@@ -157,6 +163,7 @@
 </div>
 
 <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+<script src="{{ url_for('static', filename='js/safety.js') }}"></script>
 <script src="{{ url_for('static', filename='js/chatbot.js') }}"></script>
 {% block extra_scripts %}{% endblock %}
 </body>

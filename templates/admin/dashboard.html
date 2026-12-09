@@ -17,9 +17,20 @@
     <div class="stat-box"><div class="num">₹{{ revenue_total }}</div><div class="lbl">Total revenue</div></div>
     <div class="stat-box"><div class="num">{{ pending_users }}</div><div class="lbl">Riders pending</div></div>
     <div class="stat-box"><div class="num">{{ pending_captains }}</div><div class="lbl">Captains pending</div></div>
+    <div class="stat-box"><div class="num" style="color:#b91c1c;">{{ active_sos_alerts or 0 }}</div><div class="lbl">Active SOS</div></div>
+    <div class="stat-box"><div class="num">{{ total_sos_alerts or 0 }}</div><div class="lbl">Total SOS alerts</div></div>
+    <div class="stat-box"><div class="num" style="color:#16a34a;">{{ resolved_sos_alerts or 0 }}</div><div class="lbl">Resolved SOS</div></div>
+    <div class="stat-box"><div class="num" style="color:#d97706;">{{ unexpected_stops_count or 0 }}</div><div class="lbl">Unexpected stops</div></div>
+    <div class="stat-box"><div class="num" style="color:#ea580c;">{{ need_help_count or 0 }}</div><div class="lbl">NEED HELP requests</div></div>
   </div>
 
   <div class="card-grid">
+    <a class="opt-card" href="{{ url_for('admin_safety_dashboard') }}" style="border: 2px solid #ef4444;">
+      <span class="tag rose">Emergency</span>
+      <h3>Safety &amp; SOS Monitor</h3>
+      <p>Monitor active SOS alerts, unexpected stops, live maps, and resolve incidents.</p>
+      <span class="go">Open safety monitor →</span>
+    </a>
     <a class="opt-card" href="{{ url_for('admin_approvals') }}">
       <span class="tag gold">Review</span>
       <h3>Approvals</h3>

@@ -1,0 +1,201 @@
+{% extends "base.html" %}
+{% block title %}Guardian Safety Dashboard — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap">
+
+  <div class="greet-card">
+    <div>
+      <h1>Guardian Safety Dashboard 🛡️</h1>
+      <p>Logged in as <strong>{{ acc.name }}</strong> ({{ acc.email }}). Monitoring authorized riders and active trips.</p>
+    </div>
+    <span class="status-chip approved">Email Verified</span>
+  </div>
+
+  <!-- Link a Rider Securely -->
+  <div class="panel">
+    <h2>Link a Rider Account</h2>
+    <p style="margin-top:0; font-size:.9rem;">
+      Enter the rider's email and their <b>Secure Link Code</b> (found on their "My Guardians" page) for instant linking, or omit the code to send an approval request.
+    </p>
+    <form method="POST" action="{{ url_for('guardian_link_rider') }}" style="display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end;">
+      <div class="field" style="flex:1; min-width:220px; margin-bottom:0;">
+        <label for="rider_email">Rider Email</label>
+        <input id="rider_email" type="email" name="rider_email" placeholder="rider@example.com" required>
+      </div>
+      <div class="field" style="width:200px; margin-bottom:0;">
+        <label for="link_code">Rider Link Code (optional)</label>
+        <input id="link_code" type="text" name="link_code" placeholder="VCG-XXXXXX" style="text-transform:uppercase;">
+      </div>
+      <button class="btn-block" type="submit" style="width:auto; padding:12px 20px;">Link Rider</button>
+    </form>
+  </div>
+
+  <!-- Linked Riders -->
+  <div class="panel">
+    <h2>Linked Riders</h2>
+    {% if linked_riders %}
+      <div class="card-grid" style="margin-bottom:0;">
+        {% for r in linked_riders %}
+        <div class="stat-box" style="border:1.5px solid var(--cloud-dim);">
+          <div style="font-weight:700; font-size:1.05rem;">{{ r.name }}</div>
+          <div style="font-size:.84rem; color:var(--ink-soft);">{{ r.email }}</div>
+          <div style="font-size:.84rem; margin-top:6px;"><a href="tel:{{ r.phone }}" style="color:var(--route-deep); font-weight:700;">📞 {{ r.phone }}</a></div>
+        </div>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="empty-state" style="padding:20px;">No riders linked yet. Ask your family member to add your email on their "My Guardians" page or use their link code above.</div>
+    {% endif %}
+  </div>
+
+  <!-- Active Monitored Rides -->
+  <h2 style="margin:24px 0 12px;">Active Monitored Rides</h2>
+  {% if active_rides %}
+    {% for r in active_rides %}
+      {% set s = safety_summaries.get(r.id, {}) %}
+      <div class="panel" style="margin-bottom:20px; border-left: 6px solid {% if s.safety_code in ['SOS_ACTIVE', 'SOS_ACKNOWLEDGED'] %}#dc2626{% elif s.safety_code == 'NEED_HELP' %}#ea580c{% elif s.safety_code == 'UNEXPECTED_STOP' %}#eab308{% elif s.safety_code == 'PASSENGER_CONFIRMED_SAFE' %}#16a34a{% else %}#2563eb{% endif %};">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px;">
+          <div>
+            <h2 style="margin-bottom:4px;">Ride {{ r.ride_code }} &mdash; {{ r.pickup }} &rarr; {{ r.drop }}</h2>
+            <p style="margin:0; font-size:.9rem; color:var(--ink-soft);">
+              <b>Rider:</b> {{ r.user.name }} (<a href="tel:{{ r.user.phone }}">📞 {{ r.user.phone }}</a>) &middot;
+              <b>Vehicle:</b> {{ r.vehicle_type | capitalize }} &middot;
+              <b>Ride Status:</b> <span class="pill {{ r.status }}">{{ r.status | capitalize }}</span>
+            </p>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+            <span class="safety-badge {{ s.badge_class }}">{{ s.safety_label }}</span>
+            <span class="gps-badge {{ s.gps_status }}">{{ s.gps_label }}</span>
+          </div>
+        </div>
+
+        {% if r.captain %}
+        <div class="contact-row" style="margin:14px 0; flex-wrap:wrap;">
+          <div class="avatar">{{ r.captain.name[0] | upper }}</div>
+          <div>
+            <div style="font-weight:700;">Captain: {{ r.captain.name }}</div>
+            <div style="font-size:.82rem; color:var(--ink-soft);">{{ r.captain.vehicle_type | capitalize }} &middot; {{ r.captain.vehicle_number }}</div>
+          </div>
+          <div style="margin-left:auto; display:flex; gap:8px; flex-wrap:wrap;">
+            <a class="call-btn" href="tel:{{ r.captain.phone }}">📞 Call Captain</a>
+            <a class="call-btn" href="tel:{{ r.user.phone }}" style="background:#16a34a;">📞 Call Rider</a>
+          </div>
+        </div>
+        {% endif %}
+
+        {% if s.safety_code in ['SOS_ACTIVE', 'SOS_ACKNOWLEDGED'] %}
+          <div class="alert-box-sos" style="margin:12px 0;">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+              <h3 style="color:#b91c1c; margin:0;">🚨 EMERGENCY SOS</h3>
+              <span class="pill cancelled">SOS Status: {{ s.sos_status | upper }}</span>
+            </div>
+            <p style="margin:0 0 8px; color:#991b1b;">
+              Triggered by <b>{{ (s.sos_triggered_by or 'participant') | upper }}</b> at {{ s.sos_triggered_at or 'recently' }} · Location: {{ s.location_display }}.
+              {% if s.google_maps_url %}
+                <a href="{{ s.google_maps_url }}" target="_blank" rel="noopener" style="font-weight:700; text-decoration:underline; color:#991b1b;">Open Google Maps →</a>
+              {% endif %}
+            </p>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <a href="tel:112" class="call-btn" style="background:#b91c1c;">🚨 Call 112 (Emergency)</a>
+              <a href="tel:100" class="call-btn" style="background:#1d4ed8;">👮 Call 100 (Police)</a>
+              <a href="tel:1091" class="call-btn" style="background:#be185d;">📞 Women Helpline 1091</a>
+            </div>
+          </div>
+        {% elif s.safety_code == 'NEED_HELP' %}
+          <div class="alert-box-warn" style="margin:12px 0;">
+            <h3 style="color:#c2410c; margin:0 0 6px;">⚠️ RIDER NEEDS HELP</h3>
+            <p style="margin:0 0 10px; color:#9a3412;">The rider selected NEED HELP during an unexpected stop.</p>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <a href="tel:{{ r.user.phone }}" class="call-btn" style="background:#ea580c;">📞 Call Rider</a>
+              <a href="tel:112" class="call-btn" style="background:#b91c1c;">🚨 Call 112</a>
+              <a href="tel:100" class="call-btn" style="background:#1d4ed8;">👮 Call 100</a>
+              <a href="tel:1091" class="call-btn" style="background:#be185d;">📞 Helpline 1091</a>
+            </div>
+          </div>
+        {% elif s.safety_code == 'UNEXPECTED_STOP' %}
+          <div class="alert-box-stop" style="margin:12px 0;">
+            <h3 style="color:#a16207; margin:0 0 4px;">🟡 UNEXPECTED STOP DETECTED</h3>
+            <p style="margin:0; color:#713f12;">
+              Stationary for <b>{{ s.active_stop.duration_formatted or '15+ minutes' }}</b>.
+              {% if s.active_stop and s.active_stop.captain_reason %}
+                <br><b>Captain Reason:</b> {{ s.active_stop.captain_reason }}{% if s.active_stop.captain_reason_details %} — {{ s.active_stop.captain_reason_details }}{% endif %}
+              {% endif %}
+            </p>
+          </div>
+        {% elif s.safety_code == 'PASSENGER_CONFIRMED_SAFE' %}
+          <div class="alert-box-safe" style="margin:12px 0;">
+            <h3 style="color:#166534; margin:0 0 4px;">✅ RIDER CONFIRMED SAFE</h3>
+            <p style="margin:0; color:#15803d;">
+              Rider confirmed they are safe during the stop.
+              {% if s.active_stop and s.active_stop.captain_reason %}
+                <br><b>Captain Reason:</b> {{ s.active_stop.captain_reason }}{% if s.active_stop.captain_reason_details %} — {{ s.active_stop.captain_reason_details }}{% endif %}
+              {% endif %}
+            </p>
+          </div>
+        {% endif %}
+
+        <div style="margin-top:12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+          <a class="btn-block" style="width:auto; display:inline-block;" href="{{ url_for('guardian_track_ride', ride_id=r.id) }}">
+            Open Live Tracking Map &rarr;
+          </a>
+          <span style="font-size:.84rem; color:var(--ink-soft);">
+            Last GPS: {{ s.live_updated_at or 'Waiting' }}
+            {% if s.live_lat and s.live_lng %} ({{ '%.5f'|format(s.live_lat) }}, {{ '%.5f'|format(s.live_lng) }}){% endif %}
+          </span>
+        </div>
+      </div>
+    {% endfor %}
+  {% else %}
+    <div class="panel"><div class="empty-state">No active rides right now for your linked riders.</div></div>
+  {% endif %}
+
+  <!-- Previous Emergency Events -->
+  <div class="panel">
+    <h2>Previous Emergency &amp; Stop Events</h2>
+    {% if sos_history or stop_history %}
+      {% if sos_history %}
+        <h3>SOS Alerts</h3>
+        <div class="table-wrap" style="margin-bottom:16px;">
+          <table class="data-table">
+            <thead><tr><th>Ride</th><th>Triggered By</th><th>Status</th><th>Time (UTC)</th><th>Resolution Note</th></tr></thead>
+            <tbody>
+              {% for a in sos_history %}
+              <tr>
+                <td><a href="{{ url_for('guardian_track_ride', ride_id=a.ride_id) }}">{{ a.ride.ride_code }}</a></td>
+                <td>{{ a.triggered_by | capitalize }}</td>
+                <td><span class="pill {{ 'cancelled' if a.status == 'active' else 'completed' }}">{{ a.status | upper }}</span></td>
+                <td>{{ a.created_at.strftime('%d %b %Y, %H:%M') }}</td>
+                <td>{{ a.resolution_note or '-' }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% endif %}
+
+      {% if stop_history %}
+        <h3>Unexpected Stop Events</h3>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead><tr><th>Ride</th><th>Status</th><th>Rider Response</th><th>Captain Reason</th><th>Detected (UTC)</th></tr></thead>
+            <tbody>
+              {% for st in stop_history %}
+              <tr>
+                <td><a href="{{ url_for('guardian_track_ride', ride_id=st.ride_id) }}">{{ st.ride.ride_code }}</a></td>
+                <td>{{ st.status }}</td>
+                <td>{{ st.rider_response or 'Pending' }}</td>
+                <td>{{ st.captain_reason or '-' }}{% if st.captain_reason_details %} ({{ st.captain_reason_details }}){% endif %}</td>
+                <td>{{ st.detected_at.strftime('%d %b %Y, %H:%M') }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% endif %}
+    {% else %}
+      <div class="empty-state" style="padding:20px;">No previous emergency or stop events recorded.</div>
+    {% endif %}
+  </div>
+
+</div>
+{% endblock %}

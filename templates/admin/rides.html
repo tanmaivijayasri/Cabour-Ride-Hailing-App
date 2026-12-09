@@ -12,10 +12,11 @@
     <div class="table-wrap">
       <table class="data-table">
         <thead><tr>
-          <th>Ride ID</th><th>Date</th><th>Rider</th><th>Captain</th><th>Pickup</th><th>Drop</th><th>Vehicle</th><th>Fare</th><th>Payment</th><th>Status</th>
+          <th>Ride ID</th><th>Date</th><th>Rider</th><th>Captain</th><th>Pickup</th><th>Drop</th><th>Vehicle</th><th>Fare</th><th>Payment</th><th>Status</th><th>Safety</th>
         </tr></thead>
         <tbody>
           {% for r in rides %}
+          {% set s = safety_summaries.get(r.id) if safety_summaries else None %}
           <tr>
             <td>{{ r.ride_code }}</td>
             <td>{{ r.created_at.strftime('%d %b %Y, %I:%M %p') }}</td>
@@ -27,6 +28,10 @@
             <td>₹{{ r.fare }}</td>
             <td>{{ (r.payment_method or '-') | upper }}</td>
             <td><span class="pill {{ r.status }}">{{ r.status | capitalize }}</span></td>
+            <td>
+              {% if s %}<span class="safety-badge {{ s.badge_class }}">{{ s.safety_label }}</span>{% endif %}
+              <a href="{{ url_for('admin_safety_ride_detail', ride_id=r.id) }}" style="margin-left:6px; font-weight:600; color:var(--taxi-deep);">Monitor</a>
+            </td>
           </tr>
           {% endfor %}
         </tbody>

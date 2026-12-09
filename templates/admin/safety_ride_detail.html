@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% block title %}Admin Safety Detail — {{ ride.ride_code }}{% endblock %}
+{% block content %}
+<div class="dash-wrap" style="max-width:860px;">
+  <div class="panel">
+    <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
+      <div>
+        <a href="{{ url_for('admin_safety_dashboard') }}" style="font-size:.85rem; color:var(--taxi-deep); font-weight:700;">← Back to Safety Dashboard</a>
+        <h2 style="margin:6px 0 4px;">Emergency Ride Monitor — {{ ride.ride_code }}</h2>
+        <p style="margin:0;">{{ ride.pickup }} &rarr; {{ ride.drop }} &middot; <span class="pill {{ ride.status }}">{{ ride.status | capitalize }}</span></p>
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <span id="safety-badge" class="safety-badge {{ safety.badge_class }}">{{ safety.safety_label }}</span>
+        <span id="gps-freshness-badge" class="gps-badge {{ safety.gps_status }}">{{ safety.gps_label }}</span>
+      </div>
+    </div>
+
+    <div class="two-col" style="margin:16px 0;">
+      <div class="stat-box" style="border:1.5px solid var(--cloud-dim);">
+        <div style="font-size:.75rem; color:var(--ink-soft); font-weight:700;">RIDER</div>
+        <div style="font-weight:700; font-size:1.05rem;">{{ ride.user.name }}</div>
+        <div style="font-size:.86rem;">{{ ride.user.email }} · <a href="tel:{{ ride.user.phone }}">📞 {{ ride.user.phone }}</a></div>
+      </div>
+      <div class="stat-box" style="border:1.5px solid var(--cloud-dim);">
+        <div style="font-size:.75rem; color:var(--ink-soft); font-weight:700;">CAPTAIN</div>
+        {% if ride.captain %}
+          <div style="font-weight:700; font-size:1.05rem;">{{ ride.captain.name }}</div>
+          <div style="font-size:.86rem;">{{ ride.captain.vehicle_type | capitalize }} ({{ ride.captain.vehicle_number }}) · <a href="tel:{{ ride.captain.phone }}">📞 {{ ride.captain.phone }}</a></div>
+        {% else %}
+          <div>No captain assigned</div>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if safety.sos_active %}
+    <div class="alert-box-sos" style="margin:16px 0;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+        <h3 style="color:#b91c1c; margin:0;">🚨 SOS EMERGENCY</h3>
+        <span class="pill cancelled">SOS Status: {{ safety.sos_status | upper }}</span>
+      </div>
+      <p style="margin:0 0 10px;">
+        Triggered by <b>{{ (safety.sos_triggered_by or 'participant') | upper }}</b> at {{ safety.sos_triggered_at or 'just now' }} · Location: {{ safety.location_display }}.
+        {% if safety.google_maps_url %}
+          <a href="{{ safety.google_maps_url }}" target="_blank" rel="noopener" style="font-weight:700; text-decoration:underline; color:#991b1b;">Open Google Maps →</a>
+        {% endif %}
+      </p>
+      <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+        {% if safety.sos_status == 'active' %}
+        <form method="POST" action="{{ url_for('admin_acknowledge_sos', ride_id=ride.id) }}">
+          <input type="hidden" name="next" value="{{ url_for('admin_safety_ride_detail', ride_id=ride.id) }}">
+          <button type="submit" class="btn-solid" style="border:none; cursor:pointer; background:#d97706; color:#fff !important;">Acknowledge SOS</button>
+        </form>
+        {% endif %}
+        <form method="POST" action="{{ url_for('admin_resolve_sos', ride_id=ride.id) }}" style="flex:1; display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+          <input type="hidden" name="next" value="{{ url_for('admin_safety_ride_detail', ride_id=ride.id) }}">
+          <input type="text" name="resolution_note" placeholder="Enter resolution note..." required style="flex:1; min-width:220px; padding:10px 12px; border:1px solid #fca5a5; border-radius:8px;">
+          <button type="submit" class="btn-block green" style="width:auto; padding:10px 20px;">Resolve SOS Alert</button>
+        </form>
+      </div>
+    </div>
+    {% endif %}
+
+    <h3 style="margin-bottom:8px;">Live Tracking Map</h3>
+    <div class="map-box"><iframe id="live-frame" loading="lazy"></iframe></div>
+    <div class="map-status" id="live-status">Waiting for GPS coordinates...</div>
+    <a class="map-open-link" id="live-link" href="#" target="_blank" rel="noopener">Open in OpenStreetMap →</a>
+  </div>
+
+  <div class="panel">
+    <h2>Ride Emergency Audit Trail</h2>
+    {% if audit_logs %}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>Time (UTC)</th><th>Actor</th><th>Action</th><th>Details</th><th>Coords</th></tr></thead>
+          <tbody>
+            {% for log in audit_logs %}
+            <tr>
+              <td>{{ log.created_at.strftime('%d %b %Y, %H:%M:%S') }}</td>
+              <td>{{ (log.actor_role or 'system') | capitalize }}</td>
+              <td><code>{{ log.action }}</code></td>
+              <td>{{ log.details or '-' }}</td>
+              <td>{% if log.latitude and log.longitude %}{{ '%.4f'|format(log.latitude) }}, {{ '%.4f'|format(log.longitude) }}{% else %}-{% endif %}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state" style="padding:20px;">No emergency events logged for this ride.</div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+  VC.pollLiveLocation({
+    url: "{{ url_for('admin_safety_ride_live', ride_id=ride.id) }}",
+    frameId: "live-frame", linkId: "live-link", statusId: "live-status",
+    intervalMs: 5000, keepPollingAfterComplete: false
+  });
+</script>
+{% endblock %}

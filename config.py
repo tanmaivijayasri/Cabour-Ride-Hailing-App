@@ -262,3 +262,9 @@ class Config:
 
     ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@vijayawadacabs.local")
     ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+
+    # ---- Safety, SOS & Unexpected Stop Detection ----
+    STOP_RADIUS_METERS = float(os.environ.get("STOP_RADIUS_METERS", "50.0"))
+    STOP_THRESHOLD_MINUTES = float(os.environ.get("STOP_THRESHOLD_MINUTES", "15.0"))
+    STALE_GPS_TIMEOUT_SECONDS = int(os.environ.get("STALE_GPS_TIMEOUT_SECONDS", "180"))
+    SOS_COUNTDOWN_SECONDS = int(os.environ.get("SOS_COUNTDOWN_SECONDS", "5"))

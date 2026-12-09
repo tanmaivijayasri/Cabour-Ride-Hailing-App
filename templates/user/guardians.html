@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% block title %}My Guardians — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap" style="max-width:860px;">
+
+  <div class="greet-card">
+    <div>
+      <h1>Trusted Guardians 🛡️</h1>
+      <p>Register guardians to receive ride tracking links, unexpected-stop alerts, and SOS notifications.</p>
+    </div>
+    <div style="text-align:right;">
+      <div style="font-size:.75rem; opacity:.8;">Your Secure Link Code</div>
+      <div style="font-family:monospace; font-size:1.35rem; font-weight:800; color:var(--taxi); letter-spacing:2px;">{{ acc.guardian_link_code }}</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>Register / Link a Guardian</h2>
+    <p style="margin-top:0; font-size:.9rem;">
+      Enter your guardian's name, email, and 10-digit mobile number. They can also create a Guardian account and verify their email via OTP to access the Guardian Dashboard.
+    </p>
+    <form method="POST">
+      <div class="two-col">
+        <div class="field">
+          <label for="guardian_name">Guardian Full Name</label>
+          <input id="guardian_name" type="text" name="guardian_name" required>
+        </div>
+        <div class="field">
+          <label for="guardian_phone">Guardian Phone Number</label>
+          <input id="guardian_phone" type="tel" name="guardian_phone" pattern="[6-9][0-9]{9}" maxlength="10" placeholder="10-digit mobile number" required>
+        </div>
+      </div>
+      <div class="field">
+        <label for="guardian_email">Guardian Email</label>
+        <input id="guardian_email" type="email" name="guardian_email" placeholder="guardian@example.com" required>
+      </div>
+      <button class="btn-block" type="submit" style="max-width:260px;">Add &amp; Authorize Guardian</button>
+    </form>
+  </div>
+
+  {% if pending_links %}
+  <div class="panel" style="border-left:5px solid var(--taxi);">
+    <h2>Pending Guardian Link Requests</h2>
+    {% for lnk in pending_links %}
+    <div class="contact-row" style="justify-content:space-between; flex-wrap:wrap;">
+      <div>
+        <div style="font-weight:700;">{{ lnk.guardian_name }} ({{ lnk.guardian_email }})</div>
+        <div style="font-size:.82rem; color:var(--ink-soft);">Phone: {{ lnk.guardian_phone }} · Requested on {{ lnk.created_at.strftime('%d %b %Y') }}</div>
+      </div>
+      <div style="display:flex; gap:8px;">
+        <form method="POST" action="{{ url_for('user_approve_guardian', link_id=lnk.id) }}">
+          <button class="btn-solid" type="submit" style="border:none; cursor:pointer; background:#16a34a; color:#fff !important;">Approve</button>
+        </form>
+        <form method="POST" action="{{ url_for('user_revoke_guardian', link_id=lnk.id) }}">
+          <button class="btn-ghost" type="submit" style="color:#b91c1c !important; border-color:#b91c1c; cursor:pointer;">Reject</button>
+        </form>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  <div class="panel">
+    <h2>Active Authorized Guardians</h2>
+    {% if active_links %}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Account Status</th><th>Action</th></tr></thead>
+          <tbody>
+            {% for lnk in active_links %}
+            <tr>
+              <td><strong>{{ lnk.guardian_name }}</strong></td>
+              <td>{{ lnk.guardian_email }}</td>
+              <td>{{ lnk.guardian_phone }}</td>
+              <td>
+                {% if lnk.guardian and lnk.guardian.email_verified %}
+                  <span class="pill approved">Verified Guardian</span>
+                {% else %}
+                  <span class="pill pending">Email Alerts Active (Not Registered/Verified Yet)</span>
+                {% endif %}
+              </td>
+              <td>
+                <form method="POST" action="{{ url_for('user_revoke_guardian', link_id=lnk.id) }}" onsubmit="return confirm('Revoke guardian access for {{ lnk.guardian_email }}?');">
+                  <button class="btn-ghost" type="submit" style="color:#b91c1c !important; border-color:#fca5a5; cursor:pointer; padding:5px 12px;">Revoke</button>
+                </form>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">No active guardians linked yet. Add one above so they receive emergency &amp; live tracking alerts.</div>
+    {% endif %}
+  </div>
+
+</div>
+{% endblock %}

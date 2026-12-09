@@ -12,7 +12,10 @@ import requests
 
 from config import Config, BASE_DIR
 from demand_config import DEMAND_RATIO
-from models import db, Account, AllowedLocation, Ride, Feedback, OTP, DeviceToken
+from models import (
+    db, Account, AllowedLocation, Ride, Feedback, OTP, DeviceToken,
+    GuardianLink, UnexpectedStop, SOSAlert, EmergencyAuditLog
+)
 from utils import (
     haversine_km, road_distance_km, build_price_comparison, deep_link, generate_otp,
     generate_secure_otp, hash_otp, verify_hashed_otp, normalize_indian_phone,
@@ -21,7 +24,20 @@ from utils import (
 from services.live_fare_scraper import get_live_fares
 from services.fcm_service import (
     notify_ride_requested, notify_ride_accepted, notify_ride_started,
-    notify_ride_completed, notify_sos_alert, is_fcm_configured
+    notify_ride_completed, notify_sos_alert, notify_unexpected_stop,
+    notify_need_help, notify_stop_reason, notify_sos_resolved, is_fcm_configured
+)
+from services.safety_service import (
+    CAPTAIN_STOP_REASONS, LEGACY_STOP_REASONS, generate_guardian_link_code,
+    log_emergency_action, get_authorized_guardian_emails,
+    is_guardian_authorized_for_rider, is_guardian_authorized_for_ride,
+    get_gps_freshness, process_location_update, resolve_stops_for_ride,
+    get_safety_summary
+)
+from services.safety_notifications import (
+    send_tracking_activation_email, send_unexpected_stop_email,
+    send_stop_reason_email, send_rider_need_help_email,
+    send_sos_activated_email, send_sos_resolved_email
 )
 from services.voice_service import (
     LOCATION_ALIASES,
@@ -51,13 +67,13 @@ VIDEO_SUBDIRS = {
 # Bootstrap: create tables, seed admin + sample Vijayawada pickup/drop points
 # --------------------------------------------------------------------------
 def run_database_migrations():
-    """Safely apply schema migrations to SQLite without modifying or deleting existing records."""
+    """Safely apply additive schema migrations to SQLite without modifying or deleting existing records."""
     if not str(db.engine.url).startswith("sqlite"):
         return
 
     import sqlite3
-    db_path = os.path.join(BASE_DIR, "instance", "cabapp.db")
-    if not os.path.exists(db_path):
+    db_path = db.engine.url.database
+    if not db_path or db_path == ":memory:" or not os.path.exists(db_path):
         return
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
@@ -69,6 +85,23 @@ def run_database_migrations():
     if "email_verified" not in account_cols:
         cursor.execute("ALTER TABLE accounts ADD COLUMN email_verified BOOLEAN DEFAULT 0")
         cursor.execute("UPDATE accounts SET email_verified = 1 WHERE profile_completed = 1 OR role = 'admin'")
+    if "guardian_link_code" not in account_cols:
+        cursor.execute("ALTER TABLE accounts ADD COLUMN guardian_link_code VARCHAR(16)")
+
+    ride_cols = [c[1] for c in cursor.execute("PRAGMA table_info(rides)").fetchall()]
+    new_ride_cols = [
+        ("stop_ref_lat", "FLOAT"),
+        ("stop_ref_lng", "FLOAT"),
+        ("stop_started_at", "DATETIME"),
+        ("sos_active", "BOOLEAN DEFAULT 0"),
+        ("sos_triggered_by", "VARCHAR(10)"),
+        ("sos_triggered_at", "DATETIME"),
+        ("sos_resolved_at", "DATETIME"),
+        ("sos_notes", "VARCHAR(255)"),
+    ]
+    for col_name, col_type in new_ride_cols:
+        if col_name not in ride_cols:
+            cursor.execute(f"ALTER TABLE rides ADD COLUMN {col_name} {col_type}")
 
     otp_cols = [c[1] for c in cursor.execute("PRAGMA table_info(otps)").fetchall()]
     new_otp_cols = [
@@ -215,11 +248,17 @@ def register():
         email = request.form.get("email", "").strip().lower()
         raw_phone = request.form.get("phone", "").strip()
         phone = normalize_indian_phone(raw_phone)
-        gender = request.form.get("gender")
+        gender = request.form.get("gender") or None
         password = request.form.get("password", "")
 
-        if role not in ("user", "captain"):
+        if role not in ("user", "captain", "guardian"):
             flash("Invalid account type.", "danger")
+            return redirect(url_for("register"))
+        if not name:
+            flash("Full name is required.", "danger")
+            return redirect(url_for("register"))
+        if not email or "@" not in email:
+            flash("Enter a valid email address.", "danger")
             return redirect(url_for("register"))
         if not is_valid_indian_phone(phone):
             flash("Enter a valid 10-digit Indian mobile number.", "danger")
@@ -231,9 +270,18 @@ def register():
             flash("Password must be at least 6 characters.", "danger")
             return redirect(url_for("register"))
 
+        is_guardian = (role == "guardian")
         acc = Account(
-            role=role, name=name, email=email, phone=phone, gender=gender,
-            email_verified=False, phone_verified=True
+            role=role,
+            name=name,
+            email=email,
+            phone=phone,
+            gender=gender,
+            email_verified=False,
+            phone_verified=True,
+            profile_completed=is_guardian,
+            status="approved" if is_guardian else "pending",
+            guardian_link_code=generate_guardian_link_code() if role == "user" else None,
         )
         acc.set_password(password)
         db.session.add(acc)
@@ -245,6 +293,52 @@ def register():
         return redirect(url_for("verify_email"))
 
     return render_template("register.html")
+
+
+@app.route("/guardian/register", methods=["GET", "POST"])
+def guardian_register():
+    """Convenience route for guardian registration."""
+    if request.method == "POST":
+        form_data = request.form.to_dict()
+        form_data["role"] = "guardian"
+        name = form_data.get("name", "").strip()
+        email = form_data.get("email", "").strip().lower()
+        phone = normalize_indian_phone(form_data.get("phone", "").strip())
+        password = form_data.get("password", "")
+
+        if not name or not email or "@" not in email:
+            flash("Valid name and email are required.", "danger")
+            return redirect(url_for("guardian_register"))
+        if not is_valid_indian_phone(phone):
+            flash("Enter a valid 10-digit Indian mobile number.", "danger")
+            return redirect(url_for("guardian_register"))
+        if Account.query.filter_by(email=email).first():
+            flash("An account with this email already exists.", "danger")
+            return redirect(url_for("guardian_register"))
+        if len(password) < 6:
+            flash("Password must be at least 6 characters.", "danger")
+            return redirect(url_for("guardian_register"))
+
+        acc = Account(
+            role="guardian",
+            name=name,
+            email=email,
+            phone=phone,
+            email_verified=False,
+            phone_verified=True,
+            profile_completed=True,
+            status="approved",
+        )
+        acc.set_password(password)
+        db.session.add(acc)
+        db.session.commit()
+
+        session["account_id"] = acc.id
+        session["role"] = "guardian"
+        flash("Guardian account created! Please verify your email via OTP to access the Guardian Dashboard.", "success")
+        return redirect(url_for("verify_email"))
+
+    return render_template("register.html", default_role="guardian")
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -268,6 +362,12 @@ def login():
 
         if acc.role == "admin":
             return redirect(url_for("admin_dashboard"))
+
+        if acc.role == "guardian":
+            if not acc.email_verified:
+                flash("Please verify your guardian email via OTP before accessing the dashboard.", "warning")
+                return redirect(url_for("verify_email"))
+            return redirect(url_for("guardian_dashboard"))
 
         # If email is not verified and profile not completed, redirect to email verification
         if not acc.email_verified and not acc.profile_completed:
@@ -461,6 +561,19 @@ def verify_email_otp(account_id, candidate_code, purpose="email_verify", consume
             if purpose == "email_verify":
                 acc.email_verified = True
                 acc.phone_verified = True  # Unified verification completes both requirements
+                if acc.role == "guardian":
+                    acc.profile_completed = True
+                    acc.status = "approved"
+                    # Attach any pending/active rider-created GuardianLinks matching this verified email
+                    matching_links = GuardianLink.query.filter(
+                        db.func.lower(GuardianLink.guardian_email) == (acc.email or "").strip().lower(),
+                        GuardianLink.status == "active",
+                        GuardianLink.guardian_id.is_(None),
+                    ).all()
+                    for lnk in matching_links:
+                        lnk.guardian_id = acc.id
+                        if not lnk.approved_at:
+                            lnk.approved_at = now
             db.session.commit()
         return True, (
             "Email verified successfully!" if purpose == "email_verify" else "OTP verified successfully!"
@@ -549,6 +662,8 @@ def verify_email():
 
     if acc.email_verified:
         flash("Your email is already verified.", "info")
+        if acc.role == "guardian":
+            return redirect(url_for("guardian_dashboard"))
         if not acc.profile_completed:
             return redirect(url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup"))
         return redirect(url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))
@@ -562,6 +677,8 @@ def verify_email():
         if ok:
             _clear_otp_session("email_verify")
             flash("Email verified successfully!", "success")
+            if acc.role == "guardian":
+                return redirect(url_for("guardian_dashboard"))
             if not acc.profile_completed:
                 return redirect(url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup"))
             return redirect(url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))
@@ -647,9 +764,12 @@ def api_otp_verify():
         _clear_otp_session(purpose)
         if purpose == "booking":
             return jsonify({"ok": True, "message": msg}), 200
-        next_url = (url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup")
-                    if not acc.profile_completed else
-                    url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))
+        if acc.role == "guardian":
+            next_url = url_for("guardian_dashboard")
+        else:
+            next_url = (url_for("user_profile_setup" if acc.role == "user" else "captain_profile_setup")
+                        if not acc.profile_completed else
+                        url_for("user_dashboard" if acc.role == "user" else "captain_dashboard"))
         return jsonify({"ok": True, "message": msg, "next_url": next_url}), 200
     else:
         if status_code in (404, 410, 429, 403):
@@ -721,7 +841,19 @@ def user_dashboard():
     active_ride = Ride.query.filter(
         Ride.user_id == acc.id, Ride.status.in_(["requested", "accepted", "ongoing"])
     ).order_by(Ride.created_at.desc()).first()
-    return render_template("user/dashboard.html", acc=acc, ride_count=ride_count, active_ride=active_ride)
+    if not active_ride:
+        # Keep unresolved SOS ride visible even if the ride ended
+        active_ride = Ride.query.filter(
+            Ride.user_id == acc.id, Ride.sos_active.is_(True)
+        ).order_by(Ride.created_at.desc()).first()
+    active_safety = get_safety_summary(active_ride, app.config) if active_ride else None
+    return render_template(
+        "user/dashboard.html",
+        acc=acc,
+        ride_count=ride_count,
+        active_ride=active_ride,
+        active_safety=active_safety,
+    )
 
 
 @app.route("/user/link-accounts")
@@ -1049,19 +1181,16 @@ def book_cab():
         except Exception as e:
             app.logger.warning(f"FCM notify_ride_requested error: {e}")
 
-        if guardian_email:
+        if guardian_email or get_authorized_guardian_emails(ride):
             tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
-            body = f"""
-            <p>Hello,</p>
-            <p>{acc.name} has started a cab ride booked through Vijayawada Cabs.</p>
-            <p><b>Pickup:</b> {pickup.name}<br><b>Drop:</b> {drop.name}<br>
-               <b>Ride ID:</b> {ride.ride_code}</p>
-            <p>Track the ride live here: <a href="{tracking_url}">{tracking_url}</a></p>
-            """
-            ok, err = send_email(Config, guardian_email, "Live tracking link for a Vijayawada Cabs ride", body)
-            if not ok:
-                flash(f"Ride booked, but the guardian email could not be sent ({err}). "
-                      f"Check the SMTP settings in config.py.", "warning")
+            email_results = send_tracking_activation_email(
+                app.config, ride, tracking_url,
+                extra_recipients=[guardian_email] if guardian_email else None,
+            )
+            db.session.commit()
+            failed = [r for r in email_results if not r["ok"]]
+            if failed and guardian_email:
+                flash(f"Ride booked, but the guardian email could not be sent ({failed[0]['error']}).", "warning")
 
         flash(f"Ride booked! Your ride ID is {ride.ride_code}. Waiting for a captain to accept.", "success")
         return redirect(url_for("user_dashboard"))
@@ -1081,28 +1210,71 @@ def book_cab():
     )
 
 
+def _authorize_token_tracking(ride):
+    """Validate tracking token access without leaking guardian info."""
+    acc = current_account()
+    if acc:
+        if acc.role == "admin":
+            return True
+        if acc.role == "user" and ride.user_id == acc.id:
+            return True
+        if acc.role == "captain" and ride.captain_id == acc.id:
+            return True
+        if acc.role == "guardian":
+            return is_guardian_authorized_for_ride(acc, ride)
+        return False
+    return True
+
+
 @app.route("/track/<token>")
 def track_ride(token):
+    if not token or len(token.strip()) < 12:
+        abort(404)
     ride = Ride.query.filter_by(tracking_token=token).first_or_404()
-    return render_template("user/track.html", ride=ride)
+    if not _authorize_token_tracking(ride):
+        abort(403)
+    acc = current_account()
+    can_trigger_sos = bool(
+        acc
+        and ((acc.role == "user" and ride.user_id == acc.id) or (acc.role == "captain" and ride.captain_id == acc.id))
+        and ride.status in ("accepted", "ongoing")
+    )
+    safety = get_safety_summary(ride, app.config)
+    return render_template("user/track.html", ride=ride, safety=safety, can_trigger_sos=can_trigger_sos)
 
 
-def _live_payload(ride):
+def _live_payload(ride, include_safety=True):
+    gps_status, gps_age = get_gps_freshness(ride, app.config)
     show = ride.live_visible_to_user and ride.status in ("accepted", "ongoing", "completed")
-    if not show or ride.live_lat is None:
-        return {"visible": False}
-    return {
-        "visible": True,
-        "lat": ride.live_lat,
-        "lng": ride.live_lng,
-        "updated_at": ride.live_updated_at.strftime("%H:%M:%S") if ride.live_updated_at else None,
-        "status": ride.status,
-    }
+    if not show or ride.live_lat is None or ride.live_lng is None:
+        payload = {
+            "visible": False,
+            "gps_status": gps_status,
+            "gps_age_seconds": gps_age,
+            "status": ride.status,
+        }
+    else:
+        payload = {
+            "visible": True,
+            "lat": ride.live_lat,
+            "lng": ride.live_lng,
+            "updated_at": ride.live_updated_at.strftime("%H:%M:%S") if ride.live_updated_at else None,
+            "status": ride.status,
+            "gps_status": gps_status,
+            "gps_age_seconds": gps_age,
+        }
+    if include_safety:
+        payload["safety"] = get_safety_summary(ride, app.config)
+    return payload
 
 
 @app.route("/track/<token>/live")
 def track_ride_live(token):
+    if not token or len(token.strip()) < 12:
+        abort(404)
     ride = Ride.query.filter_by(tracking_token=token).first_or_404()
+    if not _authorize_token_tracking(ride):
+        return jsonify({"ok": False, "error": "unauthorized"}), 403
     return jsonify(_live_payload(ride))
 
 
@@ -1120,7 +1292,120 @@ def user_ride_detail(ride_id):
     acc = current_account()
     ride = Ride.query.filter_by(id=ride_id, user_id=acc.id).first_or_404()
     pickup_loc = AllowedLocation.query.filter_by(name=ride.pickup).first()
-    return render_template("user/ride_live.html", ride=ride, pickup_loc=pickup_loc)
+    safety = get_safety_summary(ride, app.config)
+    return render_template("user/ride_live.html", ride=ride, pickup_loc=pickup_loc, safety=safety)
+
+
+@app.route("/user/rides/<int:ride_id>/cancel", methods=["POST"])
+@login_required("user")
+def user_cancel_ride(ride_id):
+    acc = current_account()
+    ride = Ride.query.filter_by(id=ride_id, user_id=acc.id).first_or_404()
+    if ride.status not in ("requested", "accepted"):
+        flash("Only requested or accepted rides can be cancelled.", "warning")
+        return redirect(url_for("user_ride_detail", ride_id=ride.id))
+    ride.status = "cancelled"
+    resolve_stops_for_ride(ride, reason="ride_cancelled", actor=acc)
+    db.session.commit()
+    flash(f"Ride {ride.ride_code} has been cancelled.", "info")
+    return redirect(url_for("user_dashboard"))
+
+
+@app.route("/user/guardians", methods=["GET", "POST"])
+@login_required("user")
+def user_guardians():
+    acc = current_account()
+    if not acc.guardian_link_code:
+        acc.guardian_link_code = generate_guardian_link_code()
+        db.session.commit()
+
+    if request.method == "POST":
+        g_name = request.form.get("guardian_name", "").strip()
+        g_email = request.form.get("guardian_email", "").strip().lower()
+        g_phone = normalize_indian_phone(request.form.get("guardian_phone", "").strip())
+
+        if not g_name or not g_email or "@" not in g_email:
+            flash("Valid guardian name and email are required.", "danger")
+            return redirect(url_for("user_guardians"))
+        if not is_valid_indian_phone(g_phone):
+            flash("Enter a valid 10-digit Indian mobile number for the guardian.", "danger")
+            return redirect(url_for("user_guardians"))
+        if g_email == (acc.email or "").strip().lower():
+            flash("You cannot add your own email as your guardian.", "danger")
+            return redirect(url_for("user_guardians"))
+
+        existing = GuardianLink.query.filter(
+            GuardianLink.rider_id == acc.id,
+            db.func.lower(GuardianLink.guardian_email) == g_email,
+        ).first()
+
+        guardian_acc = Account.query.filter(
+            Account.role == "guardian",
+            db.func.lower(Account.email) == g_email,
+            Account.removed.is_(False),
+        ).first()
+
+        if existing:
+            existing.guardian_name = g_name
+            existing.guardian_phone = g_phone
+            existing.status = "active"
+            existing.revoked_at = None
+            existing.approved_at = datetime.utcnow()
+            if guardian_acc and guardian_acc.email_verified:
+                existing.guardian_id = guardian_acc.id
+        else:
+            lnk = GuardianLink(
+                rider_id=acc.id,
+                guardian_id=guardian_acc.id if (guardian_acc and guardian_acc.email_verified) else None,
+                guardian_name=g_name,
+                guardian_email=g_email,
+                guardian_phone=g_phone,
+                link_code=acc.guardian_link_code,
+                status="active",
+                initiated_by="rider",
+                approved_at=datetime.utcnow(),
+            )
+            db.session.add(lnk)
+
+        db.session.commit()
+        flash(f"Guardian {g_name} ({g_email}) linked to your account.", "success")
+        return redirect(url_for("user_guardians"))
+
+    active_links = GuardianLink.query.filter_by(rider_id=acc.id, status="active").order_by(GuardianLink.created_at.desc()).all()
+    pending_links = GuardianLink.query.filter_by(rider_id=acc.id, status="pending").order_by(GuardianLink.created_at.desc()).all()
+    revoked_links = GuardianLink.query.filter_by(rider_id=acc.id, status="revoked").order_by(GuardianLink.created_at.desc()).all()
+    return render_template(
+        "user/guardians.html",
+        acc=acc,
+        active_links=active_links,
+        pending_links=pending_links,
+        revoked_links=revoked_links,
+    )
+
+
+@app.route("/user/guardians/<int:link_id>/approve", methods=["POST"])
+@login_required("user")
+def user_approve_guardian(link_id):
+    acc = current_account()
+    lnk = GuardianLink.query.filter_by(id=link_id, rider_id=acc.id).first_or_404()
+    lnk.status = "active"
+    lnk.approved_at = datetime.utcnow()
+    lnk.revoked_at = None
+    db.session.commit()
+    flash(f"Guardian link for {lnk.guardian_email} approved.", "success")
+    return redirect(url_for("user_guardians"))
+
+
+@app.route("/user/guardians/<int:link_id>/revoke", methods=["POST"])
+@login_required("user")
+def user_revoke_guardian(link_id):
+    acc = current_account()
+    lnk = GuardianLink.query.filter_by(id=link_id, rider_id=acc.id).first_or_404()
+    lnk.status = "revoked"
+    lnk.revoked_at = datetime.utcnow()
+    db.session.commit()
+    flash(f"Guardian access for {lnk.guardian_email} revoked.", "info")
+    return redirect(url_for("user_guardians"))
 
 
 @app.route("/user/rides/<int:ride_id>/hide-location", methods=["POST"])
@@ -1208,7 +1493,21 @@ def captain_profile_setup():
 def captain_dashboard():
     acc = current_account()
     completed = Ride.query.filter_by(captain_id=acc.id, status="completed").count()
-    return render_template("captain/dashboard.html", acc=acc, completed=completed)
+    my_active = Ride.query.filter(
+        Ride.captain_id == acc.id, Ride.status.in_(["accepted", "ongoing"])
+    ).order_by(Ride.created_at.desc()).first()
+    if not my_active:
+        my_active = Ride.query.filter(
+            Ride.captain_id == acc.id, Ride.sos_active.is_(True)
+        ).order_by(Ride.created_at.desc()).first()
+    safety_summary = get_safety_summary(my_active, app.config) if my_active else None
+    return render_template(
+        "captain/dashboard.html",
+        acc=acc,
+        completed=completed,
+        my_active=my_active,
+        safety_summary=safety_summary,
+    )
 
 
 @app.route("/captain/rides")
@@ -1232,11 +1531,20 @@ def captain_rides():
     ).first()
 
     active_pickup_loc = None
+    safety_summary = None
     if my_active:
         active_pickup_loc = AllowedLocation.query.filter_by(name=my_active.pickup).first()
+        safety_summary = get_safety_summary(my_active, app.config)
 
-    return render_template("captain/ride_request.html", rides=open_rides, my_active=my_active,
-                            active_pickup_loc=active_pickup_loc, acc=acc)
+    return render_template(
+        "captain/ride_request.html",
+        rides=open_rides,
+        my_active=my_active,
+        active_pickup_loc=active_pickup_loc,
+        safety_summary=safety_summary,
+        stop_reasons=CAPTAIN_STOP_REASONS,
+        acc=acc,
+    )
 
 
 @app.route("/captain/rides/<int:ride_id>/accept", methods=["POST"])
@@ -1283,13 +1591,33 @@ def captain_accept_ride(ride_id):
 def captain_start_ride(ride_id):
     acc = current_account()
     ride = Ride.query.filter_by(id=ride_id, captain_id=acc.id).first_or_404()
+    if ride.status != "accepted":
+        flash("Ride cannot be started in its current state.", "warning")
+        return redirect(url_for("captain_rides"))
+
+    now = datetime.utcnow()
     ride.status = "ongoing"
+    if not ride.tracking_token:
+        ride.tracking_token = new_tracking_token()
+    if ride.live_lat is not None and ride.live_lng is not None:
+        ride.stop_ref_lat = ride.live_lat
+        ride.stop_ref_lng = ride.live_lng
+    ride.stop_started_at = now
     db.session.commit()
 
     try:
         notify_ride_started(ride)
     except Exception as e:
         app.logger.warning(f"FCM notify_ride_started error: {e}")
+
+    if get_authorized_guardian_emails(ride):
+        try:
+            tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
+            send_tracking_activation_email(app.config, ride, tracking_url, event_time=now)
+            db.session.commit()
+        except Exception as e:
+            app.logger.warning(f"Guardian tracking email error on start: {e}")
+
     return redirect(url_for("captain_rides"))
 
 
@@ -1297,22 +1625,38 @@ def captain_start_ride(ride_id):
 @login_required("captain")
 def captain_push_live_location(ride_id):
     """Captain's browser calls this repeatedly (via geolocation.watchPosition)
-    while a ride is accepted/ongoing, to keep the live tracking point fresh."""
+    while a ride is accepted/ongoing, to keep the live tracking point fresh
+    and run unexpected stop detection."""
     acc = current_account()
     ride = Ride.query.filter_by(id=ride_id, captain_id=acc.id).first_or_404()
     if ride.status not in ("accepted", "ongoing"):
         return jsonify({"ok": False, "error": "ride not active"}), 400
 
-    lat = request.json.get("lat")
-    lng = request.json.get("lng")
+    data = request.get_json(silent=True) or {}
+    lat = data.get("lat")
+    lng = data.get("lng")
     if lat is None or lng is None:
         return jsonify({"ok": False, "error": "lat/lng required"}), 400
 
-    ride.live_lat = float(lat)
-    ride.live_lng = float(lng)
-    ride.live_updated_at = datetime.utcnow()
+    result = process_location_update(ride, float(lat), float(lng), app.config)
+
+    if result.get("status") == "unexpected_stop_detected" and result.get("event") is not None:
+        stop_event = result["event"]
+        if not ride.tracking_token:
+            ride.tracking_token = new_tracking_token()
+        tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
+        try:
+            send_unexpected_stop_email(app.config, ride, stop_event, tracking_url)
+        except Exception as e:
+            app.logger.warning(f"Unexpected stop email error: {e}")
+        try:
+            notify_unexpected_stop(ride, stop_event)
+        except Exception as e:
+            app.logger.warning(f"FCM notify_unexpected_stop error: {e}")
+
     db.session.commit()
-    return jsonify({"ok": True})
+    summary = get_safety_summary(ride, app.config)
+    return jsonify({"ok": True, "result": result.get("status"), "safety": summary})
 
 
 @app.route("/captain/rides/<int:ride_id>/complete", methods=["POST"])
@@ -1324,6 +1668,7 @@ def captain_complete_ride(ride_id):
     ride.payment_done = True
     ride.status = "completed"
     ride.completed_at = datetime.utcnow()
+    resolve_stops_for_ride(ride, reason="ride_completed", actor=acc, now=ride.completed_at)
     db.session.commit()
 
     try:
@@ -1351,6 +1696,699 @@ def captain_history_download():
 
 
 # --------------------------------------------------------------------------
+# GUARDIAN DASHBOARD & AUTHORIZED TRACKING
+# --------------------------------------------------------------------------
+def _require_verified_guardian(is_api=False):
+    if "account_id" not in session:
+        if is_api:
+            return None, (jsonify({"ok": False, "error": "Authentication required."}), 401)
+        flash("Please log in first.", "warning")
+        return None, redirect(url_for("login"))
+
+    acc = current_account()
+    if not acc or acc.removed:
+        session.clear()
+        if is_api:
+            return None, (jsonify({"ok": False, "error": "Account unavailable."}), 403)
+        return None, redirect(url_for("login"))
+
+    if acc.role != "guardian":
+        if is_api:
+            return None, (jsonify({"ok": False, "error": "Guardian access required."}), 403)
+        abort(403)
+
+    if not acc.email_verified:
+        if is_api:
+            return None, (jsonify({"ok": False, "error": "Guardian email must be verified via OTP."}), 403)
+        flash("Please verify your email via OTP before accessing the Guardian Dashboard.", "warning")
+        return None, redirect(url_for("verify_email"))
+
+    return acc, None
+
+
+def _guardian_authorized_rides_query(acc):
+    email_lower = (acc.email or "").strip().lower()
+    active_links = GuardianLink.query.filter(
+        GuardianLink.status == "active",
+        db.or_(
+            GuardianLink.guardian_id == acc.id,
+            db.func.lower(GuardianLink.guardian_email) == email_lower,
+        ),
+    ).all()
+    linked_rider_ids = [lnk.rider_id for lnk in active_links]
+
+    revoked_rider_ids = {
+        lnk.rider_id
+        for lnk in GuardianLink.query.filter(
+            GuardianLink.status == "revoked",
+            db.or_(
+                GuardianLink.guardian_id == acc.id,
+                db.func.lower(GuardianLink.guardian_email) == email_lower,
+            ),
+        ).all()
+    }
+
+    conds = [db.func.lower(Ride.guardian_email) == email_lower]
+    if linked_rider_ids:
+        conds.append(Ride.user_id.in_(linked_rider_ids))
+
+    query = Ride.query.filter(db.or_(*conds))
+    if revoked_rider_ids:
+        # Revoked riders remain excluded unless re-linked via an active link
+        excluded_ids = [rid for rid in revoked_rider_ids if rid not in linked_rider_ids]
+        if excluded_ids:
+            query = query.filter(~Ride.user_id.in_(excluded_ids))
+    return query, active_links
+
+
+@app.route("/guardian/dashboard")
+def guardian_dashboard():
+    acc, err_resp = _require_verified_guardian(is_api=False)
+    if err_resp:
+        return err_resp
+
+    rides_query, active_links = _guardian_authorized_rides_query(acc)
+    linked_riders = []
+    seen_rider_ids = set()
+    for lnk in active_links:
+        if lnk.rider and lnk.rider.id not in seen_rider_ids:
+            seen_rider_ids.add(lnk.rider.id)
+            linked_riders.append(lnk.rider)
+
+    email_lower = (acc.email or "").strip().lower()
+    pending_links = GuardianLink.query.filter(
+        GuardianLink.status == "pending",
+        db.or_(
+            GuardianLink.guardian_id == acc.id,
+            db.func.lower(GuardianLink.guardian_email) == email_lower,
+        ),
+    ).order_by(GuardianLink.created_at.desc()).all()
+
+    active_rides = rides_query.filter(
+        db.or_(
+            Ride.status.in_(["requested", "accepted", "ongoing"]),
+            Ride.sos_active.is_(True),
+        )
+    ).order_by(Ride.created_at.desc()).all()
+
+    past_rides = rides_query.filter(
+        Ride.status.in_(["completed", "cancelled"]),
+        Ride.sos_active.is_(False),
+    ).order_by(Ride.created_at.desc()).limit(25).all()
+
+    all_authorized_ride_ids = [r.id for r in rides_query.all()]
+    sos_history = []
+    stop_history = []
+    if all_authorized_ride_ids:
+        sos_history = SOSAlert.query.filter(
+            SOSAlert.ride_id.in_(all_authorized_ride_ids)
+        ).order_by(SOSAlert.created_at.desc()).limit(30).all()
+        stop_history = UnexpectedStop.query.filter(
+            UnexpectedStop.ride_id.in_(all_authorized_ride_ids)
+        ).order_by(UnexpectedStop.detected_at.desc()).limit(30).all()
+
+    safety_summaries = {r.id: get_safety_summary(r, app.config) for r in active_rides}
+
+    return render_template(
+        "guardian/dashboard.html",
+        acc=acc,
+        linked_riders=linked_riders,
+        pending_links=pending_links,
+        active_rides=active_rides,
+        past_rides=past_rides,
+        safety_summaries=safety_summaries,
+        sos_history=sos_history,
+        stop_history=stop_history,
+    )
+
+
+@app.route("/guardian/link-rider", methods=["POST"])
+def guardian_link_rider():
+    acc, err_resp = _require_verified_guardian(is_api=False)
+    if err_resp:
+        return err_resp
+
+    rider_email = request.form.get("rider_email", "").strip().lower()
+    link_code = request.form.get("link_code", "").strip().upper()
+    if not rider_email:
+        flash("Please enter the rider's registered email.", "danger")
+        return redirect(url_for("guardian_dashboard"))
+
+    rider = Account.query.filter(
+        Account.role == "user",
+        db.func.lower(Account.email) == rider_email,
+        Account.removed.is_(False),
+    ).first()
+    if not rider:
+        flash("No active rider account found for that email.", "danger")
+        return redirect(url_for("guardian_dashboard"))
+
+    existing = GuardianLink.query.filter(
+        GuardianLink.rider_id == rider.id,
+        db.func.lower(GuardianLink.guardian_email) == (acc.email or "").strip().lower(),
+    ).first()
+
+    code_matched = bool(link_code and rider.guardian_link_code and link_code == rider.guardian_link_code.upper())
+    now = datetime.utcnow()
+
+    if existing:
+        existing.guardian_id = acc.id
+        existing.guardian_name = acc.name
+        existing.guardian_phone = acc.phone
+        if code_matched or existing.status == "active":
+            existing.status = "active"
+            existing.approved_at = existing.approved_at or now
+            existing.revoked_at = None
+            flash(f"Linked securely to rider {rider.name}!", "success")
+        else:
+            existing.status = "pending"
+            existing.initiated_by = "guardian"
+            flash(f"Link request sent to {rider.name}. Waiting for rider approval.", "info")
+    else:
+        lnk = GuardianLink(
+            rider_id=rider.id,
+            guardian_id=acc.id,
+            guardian_name=acc.name,
+            guardian_email=(acc.email or "").strip().lower(),
+            guardian_phone=acc.phone,
+            link_code=link_code or None,
+            status="active" if code_matched else "pending",
+            initiated_by="guardian",
+            approved_at=now if code_matched else None,
+        )
+        db.session.add(lnk)
+        if code_matched:
+            flash(f"Verified link code! You are now linked to rider {rider.name}.", "success")
+        else:
+            flash(f"Link request sent to {rider.name}. The rider must approve your request before you can monitor their rides.", "info")
+
+    db.session.commit()
+    return redirect(url_for("guardian_dashboard"))
+
+
+@app.route("/guardian/rides/<int:ride_id>/track")
+def guardian_track_ride(ride_id):
+    acc, err_resp = _require_verified_guardian(is_api=False)
+    if err_resp:
+        return err_resp
+
+    ride = Ride.query.get_or_404(ride_id)
+    if not is_guardian_authorized_for_ride(acc, ride):
+        abort(403)
+
+    safety = get_safety_summary(ride, app.config)
+    stop_events = UnexpectedStop.query.filter_by(ride_id=ride.id).order_by(UnexpectedStop.detected_at.desc()).all()
+    sos_events = SOSAlert.query.filter_by(ride_id=ride.id).order_by(SOSAlert.created_at.desc()).all()
+    return render_template(
+        "guardian/track.html",
+        acc=acc,
+        ride=ride,
+        safety=safety,
+        stop_events=stop_events,
+        sos_events=sos_events,
+    )
+
+
+@app.route("/guardian/rides/<int:ride_id>/live")
+def guardian_ride_live(ride_id):
+    acc, err_resp = _require_verified_guardian(is_api=True)
+    if err_resp:
+        return err_resp
+
+    ride = Ride.query.get_or_404(ride_id)
+    if not is_guardian_authorized_for_ride(acc, ride):
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+    return jsonify(_live_payload(ride))
+
+
+@app.route("/api/guardian/dashboard-data")
+def api_guardian_dashboard_data():
+    acc, err_resp = _require_verified_guardian(is_api=True)
+    if err_resp:
+        return err_resp
+
+    rides_query, _links = _guardian_authorized_rides_query(acc)
+    active_rides = rides_query.filter(
+        Ride.status.in_(["requested", "accepted", "ongoing"])
+    ).order_by(Ride.created_at.desc()).all()
+
+    return jsonify({
+        "ok": True,
+        "rides": [
+            {
+                "id": r.id,
+                "ride_code": r.ride_code,
+                "pickup": r.pickup,
+                "drop": r.drop,
+                "status": r.status,
+                "safety": get_safety_summary(r, app.config),
+            }
+            for r in active_rides
+        ],
+    })
+
+
+# --------------------------------------------------------------------------
+# SAFETY APIs: SOS, UNEXPECTED STOP, GPS & AUDIT
+# --------------------------------------------------------------------------
+def _authorize_safety_reader(ride, token=None):
+    acc = current_account()
+    if acc:
+        if acc.role == "admin":
+            return True
+        if acc.role == "user" and ride.user_id == acc.id:
+            return True
+        if acc.role == "captain" and ride.captain_id == acc.id:
+            return True
+        if acc.role == "guardian" and is_guardian_authorized_for_ride(acc, ride):
+            return True
+    if token and ride.tracking_token and token == ride.tracking_token:
+        return True
+    return False
+
+
+@app.route("/api/rides/<int:ride_id>/safety-status")
+def ride_safety_status(ride_id):
+    ride = Ride.query.get_or_404(ride_id)
+    token = request.args.get("token")
+    if not _authorize_safety_reader(ride, token=token):
+        return jsonify({"ok": False, "error": "unauthorized"}), 403
+    summary = get_safety_summary(ride, app.config)
+    return jsonify({"ok": True, "safety": summary})
+
+
+@app.route("/api/rides/<int:ride_id>/sos", methods=["POST"])
+def trigger_sos(ride_id):
+    """Activate Emergency SOS for an active ride (Rider or Captain)."""
+    if "account_id" not in session:
+        return jsonify({"ok": False, "error": "not logged in"}), 401
+    acc = current_account()
+    if not acc or acc.removed:
+        return jsonify({"ok": False, "error": "account unavailable"}), 403
+
+    ride = Ride.query.get_or_404(ride_id)
+    is_rider = (acc.role == "user" and ride.user_id == acc.id)
+    is_captain = (acc.role == "captain" and ride.captain_id == acc.id)
+
+    if not (is_rider or is_captain):
+        return jsonify({"ok": False, "error": "forbidden: not authorized for this ride"}), 403
+
+    if ride.status not in ("accepted", "ongoing"):
+        return jsonify({"ok": False, "error": "SOS can only be activated for an active ride"}), 400
+
+    # Prevent duplicate active/acknowledged SOS alerts on the same ride
+    existing_active = SOSAlert.query.filter(
+        SOSAlert.ride_id == ride.id,
+        SOSAlert.status.in_(["active", "acknowledged"]),
+    ).first()
+    if existing_active or ride.sos_active:
+        summary = get_safety_summary(ride, app.config)
+        return jsonify({
+            "ok": True,
+            "already_active": True,
+            "message": "SOS alert is already active for this ride.",
+            "safety": summary,
+        }), 200
+
+    data = request.get_json(silent=True) or request.form
+    lat_raw = data.get("lat")
+    lng_raw = data.get("lng")
+    triggered_by = "rider" if is_rider else "captain"
+    notes = (data.get("notes") or f"SOS triggered by {triggered_by.capitalize()} ({acc.name})").strip()[:255]
+
+    now = datetime.utcnow()
+    if lat_raw is not None and lng_raw is not None and str(lat_raw) != "" and str(lng_raw) != "":
+        ride.live_lat = float(lat_raw)
+        ride.live_lng = float(lng_raw)
+        ride.live_updated_at = now
+
+    if not ride.tracking_token:
+        ride.tracking_token = new_tracking_token()
+
+    ride.sos_active = True
+    ride.sos_triggered_by = triggered_by
+    ride.sos_triggered_at = now
+    ride.sos_resolved_at = None
+    ride.sos_notes = notes
+
+    sos_alert = SOSAlert(
+        ride_id=ride.id,
+        triggered_by=triggered_by,
+        account_id=acc.id,
+        latitude=ride.live_lat,
+        longitude=ride.live_lng,
+        status="active",
+        source="sos_button",
+        created_at=now,
+        notes=notes,
+    )
+    db.session.add(sos_alert)
+    db.session.flush()
+
+    log_emergency_action(
+        ride_id=ride.id,
+        action="SOS_TRIGGERED",
+        actor=acc,
+        actor_role=triggered_by,
+        sos_alert_id=sos_alert.id,
+        details=notes,
+        lat=ride.live_lat,
+        lng=ride.live_lng,
+        now=now,
+    )
+
+    tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
+    try:
+        send_sos_activated_email(app.config, ride, sos_alert, tracking_url, event_time=now)
+    except Exception as e:
+        app.logger.warning(f"Guardian SOS email error: {e}")
+
+    db.session.commit()
+
+    try:
+        notify_sos_alert(ride, triggered_by, notes, sos_alert=sos_alert)
+    except Exception as e:
+        app.logger.warning(f"FCM notify_sos_alert error: {e}")
+
+    summary = get_safety_summary(ride, app.config)
+    return jsonify({
+        "ok": True,
+        "already_active": False,
+        "sos_alert_id": sos_alert.id,
+        "message": f"🚨 SOS Emergency Activated by {triggered_by.capitalize()}! Guardian, ride participant, and admin alerted.",
+        "safety": summary,
+    })
+
+
+@app.route("/api/rides/<int:ride_id>/sos/cancel-countdown", methods=["POST"])
+def cancel_sos_countdown(ride_id):
+    """Audit accidental SOS trigger cancelled during the 5-second countdown."""
+    if "account_id" not in session:
+        return jsonify({"ok": False, "error": "not logged in"}), 401
+    acc = current_account()
+    ride = Ride.query.get_or_404(ride_id)
+
+    is_rider = (acc.role == "user" and ride.user_id == acc.id)
+    is_captain = (acc.role == "captain" and ride.captain_id == acc.id)
+    if not (is_rider or is_captain):
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+
+    log_emergency_action(
+        ride_id=ride.id,
+        action="SOS_COUNTDOWN_CANCELLED",
+        actor=acc,
+        actor_role="rider" if is_rider else "captain",
+        details="User cancelled SOS during the 5-second countdown.",
+        lat=ride.live_lat,
+        lng=ride.live_lng,
+    )
+    db.session.commit()
+    return jsonify({"ok": True, "message": "SOS countdown cancelled."})
+
+
+@app.route("/api/rides/<int:ride_id>/sos/acknowledge", methods=["POST"])
+def acknowledge_sos(ride_id):
+    """Acknowledge an active SOS alert (administrator only)."""
+    if "account_id" not in session:
+        return jsonify({"ok": False, "error": "not logged in"}), 401
+    acc = current_account()
+    if not acc or acc.role != "admin":
+        return jsonify({"ok": False, "error": "admin authorization required"}), 403
+    ride = Ride.query.get_or_404(ride_id)
+
+    active_alerts = SOSAlert.query.filter_by(ride_id=ride.id, status="active").all()
+    if not active_alerts:
+        return jsonify({"ok": False, "error": "No unacknowledged active SOS alert found."}), 404
+
+    now = datetime.utcnow()
+    for a in active_alerts:
+        a.status = "acknowledged"
+    log_emergency_action(
+        ride_id=ride.id,
+        action="SOS_ACKNOWLEDGED",
+        actor=acc,
+        actor_role="admin",
+        sos_alert_id=active_alerts[0].id,
+        details=f"SOS acknowledged by administrator {acc.name}.",
+        lat=ride.live_lat,
+        lng=ride.live_lng,
+        now=now,
+    )
+    db.session.commit()
+    summary = get_safety_summary(ride, app.config)
+    return jsonify({"ok": True, "message": "SOS alert marked as acknowledged.", "safety": summary})
+
+
+@app.route("/api/rides/<int:ride_id>/sos/resolve", methods=["POST"])
+def resolve_sos(ride_id):
+    """Resolve active or acknowledged SOS alert (authorized rider, assigned captain, or admin)."""
+    if "account_id" not in session:
+        return jsonify({"ok": False, "error": "not logged in"}), 401
+    acc = current_account()
+    ride = Ride.query.get_or_404(ride_id)
+
+    is_rider = (acc.role == "user" and ride.user_id == acc.id)
+    is_captain = (acc.role == "captain" and ride.captain_id == acc.id)
+    is_admin = (acc.role == "admin")
+    if not (is_rider or is_captain or is_admin):
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+
+    data = request.get_json(silent=True) or request.form
+    resolution_note = (data.get("resolution_note") or data.get("note") or "Situation verified and resolved.").strip()
+
+    now = datetime.utcnow()
+    ride.sos_active = False
+    ride.sos_resolved_at = now
+
+    active_alerts = SOSAlert.query.filter(
+        SOSAlert.ride_id == ride.id,
+        SOSAlert.status.in_(["active", "acknowledged"]),
+    ).all()
+    if not active_alerts:
+        return jsonify({"ok": False, "error": "No active SOS alert found for this ride."}), 404
+
+    for a in active_alerts:
+        a.status = "resolved"
+        a.resolved_at = now
+        a.resolved_by_id = acc.id
+        a.resolution_note = resolution_note
+
+    last_alert = active_alerts[0]
+    log_emergency_action(
+        ride_id=ride.id,
+        action="SOS_RESOLVED",
+        actor=acc,
+        actor_role=acc.role,
+        sos_alert_id=last_alert.id,
+        details=f"Resolved by {acc.name} ({acc.role}): {resolution_note}",
+        lat=ride.live_lat,
+        lng=ride.live_lng,
+        now=now,
+    )
+
+    if not ride.tracking_token:
+        ride.tracking_token = new_tracking_token()
+    tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
+    try:
+        send_sos_resolved_email(
+            app.config,
+            ride,
+            last_alert,
+            tracking_url,
+            resolved_by_name=f"{acc.name} ({acc.role.capitalize()})",
+            resolution_note=resolution_note,
+            event_time=now,
+        )
+    except Exception as e:
+        app.logger.warning(f"Guardian SOS resolved email error: {e}")
+
+    db.session.commit()
+
+    try:
+        notify_sos_resolved(ride, resolved_by_role=acc.role)
+    except Exception as e:
+        app.logger.warning(f"FCM notify_sos_resolved error: {e}")
+
+    summary = get_safety_summary(ride, app.config)
+    return jsonify({"ok": True, "message": "SOS alert has been resolved.", "safety": summary})
+
+
+@app.route("/api/rides/<int:ride_id>/unexpected-stop/<int:event_id>/response", methods=["POST"])
+def rider_stop_response(ride_id, event_id):
+    """Handle rider's response to unexpected stop alert: safe, need_help, or sos."""
+    if "account_id" not in session:
+        return jsonify({"ok": False, "error": "not logged in"}), 401
+    acc = current_account()
+    ride = Ride.query.get_or_404(ride_id)
+    if acc.role != "user" or ride.user_id != acc.id:
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+
+    event = UnexpectedStop.query.filter_by(id=event_id, ride_id=ride.id).first_or_404()
+    data = request.get_json(silent=True) or request.form
+    resp_choice = (data.get("response") or "").strip().lower()
+
+    if resp_choice not in ("safe", "need_help", "sos"):
+        return jsonify({"ok": False, "error": "invalid response choice"}), 400
+
+    now = datetime.utcnow()
+    event.rider_response = resp_choice
+    event.rider_response_at = now
+    if not ride.tracking_token:
+        ride.tracking_token = new_tracking_token()
+    tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
+
+    if resp_choice == "safe":
+        event.status = "ACKNOWLEDGED"
+        msg = "Thank you for confirming you are safe. Continuous monitoring remains active."
+        log_emergency_action(
+            ride_id=ride.id,
+            action="STOP_RIDER_SAFE",
+            actor=acc,
+            actor_role="rider",
+            unexpected_stop_id=event.id,
+            details="Rider selected I'M SAFE.",
+            lat=ride.live_lat,
+            lng=ride.live_lng,
+            now=now,
+        )
+    elif resp_choice == "need_help":
+        event.status = "NEED_HELP"
+        msg = "Guardian and Cabour Administrator have been notified that you need help."
+        log_emergency_action(
+            ride_id=ride.id,
+            action="STOP_RIDER_NEED_HELP",
+            actor=acc,
+            actor_role="rider",
+            unexpected_stop_id=event.id,
+            details="Rider selected NEED HELP during unexpected stop.",
+            lat=ride.live_lat,
+            lng=ride.live_lng,
+            now=now,
+        )
+        try:
+            send_rider_need_help_email(app.config, ride, event, tracking_url, event_time=now)
+        except Exception as e:
+            app.logger.warning(f"Guardian NEED HELP email error: {e}")
+    else:  # sos
+        event.status = "ESCALATED_TO_SOS"
+        msg = "Emergency SOS activated! Guardian, captain, and administrator alerted."
+        log_emergency_action(
+            ride_id=ride.id,
+            action="STOP_ESCALATED_TO_SOS",
+            actor=acc,
+            actor_role="rider",
+            unexpected_stop_id=event.id,
+            details="Rider selected SOS from unexpected stop alert.",
+            lat=ride.live_lat,
+            lng=ride.live_lng,
+            now=now,
+        )
+        existing_sos = SOSAlert.query.filter_by(ride_id=ride.id, status="active").first()
+        if not existing_sos:
+            ride.sos_active = True
+            ride.sos_triggered_by = "rider"
+            ride.sos_triggered_at = now
+            ride.sos_resolved_at = None
+            ride.sos_notes = "Escalated from Unexpected Stop alert"
+            sos = SOSAlert(
+                ride_id=ride.id,
+                triggered_by="rider",
+                account_id=acc.id,
+                latitude=ride.live_lat,
+                longitude=ride.live_lng,
+                status="active",
+                source="stop_escalation",
+                created_at=now,
+                notes="Escalated from Unexpected Stop alert",
+            )
+            db.session.add(sos)
+            db.session.flush()
+            try:
+                send_sos_activated_email(app.config, ride, sos, tracking_url, event_time=now)
+            except Exception as e:
+                app.logger.warning(f"Guardian SOS escalation email error: {e}")
+        else:
+            sos = existing_sos
+
+    db.session.commit()
+
+    if resp_choice == "need_help":
+        try:
+            notify_need_help(ride, event)
+        except Exception as e:
+            app.logger.warning(f"FCM notify_need_help error: {e}")
+    elif resp_choice == "sos":
+        try:
+            notify_sos_alert(ride, "rider", "Escalated from Unexpected Stop alert", sos_alert=sos)
+        except Exception as e:
+            app.logger.warning(f"FCM notify_sos_alert error: {e}")
+
+    summary = get_safety_summary(ride, app.config)
+    return jsonify({"ok": True, "message": msg, "safety": summary})
+
+
+@app.route("/api/rides/<int:ride_id>/unexpected-stop/<int:event_id>/reason", methods=["POST"])
+def captain_stop_reason(ride_id, event_id):
+    """Allow captain to submit a stop reason and additional details."""
+    if "account_id" not in session:
+        return jsonify({"ok": False, "error": "not logged in"}), 401
+    acc = current_account()
+    ride = Ride.query.get_or_404(ride_id)
+    if acc.role != "captain" or ride.captain_id != acc.id:
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+
+    event = UnexpectedStop.query.filter_by(id=event_id, ride_id=ride.id).first_or_404()
+    data = request.get_json(silent=True) or request.form
+    reason = (data.get("reason") or "").strip()
+    details = (data.get("details") or data.get("additional_details") or "").strip()
+
+    allowed = set(CAPTAIN_STOP_REASONS) | LEGACY_STOP_REASONS
+    if not (reason in allowed or reason.startswith("Other")):
+        return jsonify({"ok": False, "error": "invalid reason"}), 400
+
+    now = datetime.utcnow()
+    event.captain_reason = reason
+    event.captain_reason_details = details or None
+    event.captain_reason_at = now
+
+    log_emergency_action(
+        ride_id=ride.id,
+        action="STOP_CAPTAIN_REASON",
+        actor=acc,
+        actor_role="captain",
+        unexpected_stop_id=event.id,
+        details=f"Reason: {reason}" + (f" | Details: {details}" if details else ""),
+        lat=ride.live_lat,
+        lng=ride.live_lng,
+        now=now,
+    )
+
+    if not ride.tracking_token:
+        ride.tracking_token = new_tracking_token()
+    tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
+    try:
+        send_stop_reason_email(app.config, ride, event, tracking_url, event_time=now)
+    except Exception as e:
+        app.logger.warning(f"Guardian stop reason email error: {e}")
+
+    db.session.commit()
+
+    try:
+        notify_stop_reason(ride, event)
+    except Exception as e:
+        app.logger.warning(f"FCM notify_stop_reason error: {e}")
+
+    summary = get_safety_summary(ride, app.config)
+    return jsonify({
+        "ok": True,
+        "captain_reason": event.captain_reason,
+        "captain_reason_details": event.captain_reason_details,
+        "message": "Stop reason recorded and shared with rider and guardian.",
+        "safety": summary,
+    })
+
+
+# --------------------------------------------------------------------------
 # ADMIN
 # --------------------------------------------------------------------------
 @app.route("/admin/dashboard")
@@ -1369,12 +2407,195 @@ def admin_dashboard():
     pending_users = Account.query.filter_by(role="user", status="pending", profile_completed=True).count()
     pending_captains = Account.query.filter_by(role="captain", status="pending", profile_completed=True).count()
 
+    total_sos_alerts = SOSAlert.query.count()
+    active_sos_alerts = SOSAlert.query.filter(SOSAlert.status.in_(["active", "acknowledged"])).count()
+    resolved_sos_alerts = SOSAlert.query.filter_by(status="resolved").count()
+    unexpected_stops_count = UnexpectedStop.query.count()
+    need_help_count = UnexpectedStop.query.filter(
+        db.or_(UnexpectedStop.status == "NEED_HELP", UnexpectedStop.rider_response == "need_help")
+    ).count()
+
     return render_template(
         "admin/dashboard.html",
         total_rides=total_rides, completed_rides=completed_rides,
         rides_today=rides_today, revenue_total=round(revenue_total, 2),
         pending_users=pending_users, pending_captains=pending_captains,
+        total_sos_alerts=total_sos_alerts,
+        active_sos_alerts=active_sos_alerts,
+        resolved_sos_alerts=resolved_sos_alerts,
+        unexpected_stops_count=unexpected_stops_count,
+        need_help_count=need_help_count,
     )
+
+
+@app.route("/admin/safety")
+@login_required("admin")
+def admin_safety_dashboard():
+    total_sos_alerts = SOSAlert.query.count()
+    active_sos_alerts = SOSAlert.query.filter(SOSAlert.status.in_(["active", "acknowledged"])).count()
+    resolved_sos_alerts = SOSAlert.query.filter_by(status="resolved").count()
+    unexpected_stops_count = UnexpectedStop.query.count()
+    need_help_count = UnexpectedStop.query.filter(
+        db.or_(UnexpectedStop.status == "NEED_HELP", UnexpectedStop.rider_response == "need_help")
+    ).count()
+
+    # Current emergency rides: active/acknowledged SOS, NEED_HELP, or unresolved unexpected stop on active rides
+    open_stop_ride_ids = {
+        s.ride_id
+        for s in UnexpectedStop.query.filter(
+            UnexpectedStop.resolved_at.is_(None),
+            UnexpectedStop.status.in_(["DETECTED", "NEED_HELP", "ESCALATED_TO_SOS"]),
+        ).all()
+    }
+    active_sos_ride_ids = {
+        a.ride_id for a in SOSAlert.query.filter(SOSAlert.status.in_(["active", "acknowledged"])).all()
+    }
+    emergency_ride_ids = open_stop_ride_ids | active_sos_ride_ids
+
+    current_emergency_rides = []
+    if emergency_ride_ids:
+        current_emergency_rides = Ride.query.filter(
+            Ride.id.in_(list(emergency_ride_ids))
+        ).order_by(Ride.created_at.desc()).all()
+
+    safety_summaries = {r.id: get_safety_summary(r, app.config) for r in current_emergency_rides}
+
+    sos_alerts = SOSAlert.query.order_by(SOSAlert.created_at.desc()).limit(50).all()
+    unexpected_stops = UnexpectedStop.query.order_by(UnexpectedStop.detected_at.desc()).limit(50).all()
+    audit_logs = EmergencyAuditLog.query.order_by(EmergencyAuditLog.created_at.desc()).limit(60).all()
+
+    focus_ride_id = request.args.get("ride_id", type=int)
+
+    return render_template(
+        "admin/safety.html",
+        total_sos_alerts=total_sos_alerts,
+        active_sos_alerts=active_sos_alerts,
+        resolved_sos_alerts=resolved_sos_alerts,
+        unexpected_stops_count=unexpected_stops_count,
+        need_help_count=need_help_count,
+        current_emergency_rides=current_emergency_rides,
+        safety_summaries=safety_summaries,
+        sos_alerts=sos_alerts,
+        unexpected_stops=unexpected_stops,
+        audit_logs=audit_logs,
+        focus_ride_id=focus_ride_id,
+    )
+
+
+@app.route("/admin/safety/rides/<int:ride_id>")
+@login_required("admin")
+def admin_safety_ride_detail(ride_id):
+    ride = Ride.query.get_or_404(ride_id)
+    safety = get_safety_summary(ride, app.config)
+    sos_alerts = SOSAlert.query.filter_by(ride_id=ride.id).order_by(SOSAlert.created_at.desc()).all()
+    unexpected_stops = UnexpectedStop.query.filter_by(ride_id=ride.id).order_by(UnexpectedStop.detected_at.desc()).all()
+    audit_logs = EmergencyAuditLog.query.filter_by(ride_id=ride.id).order_by(EmergencyAuditLog.created_at.desc()).all()
+    return render_template(
+        "admin/safety_ride_detail.html",
+        ride=ride,
+        safety=safety,
+        sos_alerts=sos_alerts,
+        unexpected_stops=unexpected_stops,
+        audit_logs=audit_logs,
+    )
+
+
+@app.route("/admin/safety/rides/<int:ride_id>/live")
+@login_required("admin")
+def admin_safety_ride_live(ride_id):
+    ride = Ride.query.get_or_404(ride_id)
+    return jsonify(_live_payload(ride))
+
+
+@app.route("/admin/safety/sos/<int:ride_id>/acknowledge", methods=["POST"])
+@login_required("admin")
+def admin_acknowledge_sos(ride_id):
+    acc = current_account()
+    ride = Ride.query.get_or_404(ride_id)
+    now = datetime.utcnow()
+    active_alerts = SOSAlert.query.filter_by(ride_id=ride.id, status="active").all()
+    for a in active_alerts:
+        a.status = "acknowledged"
+    if active_alerts:
+        log_emergency_action(
+            ride_id=ride.id,
+            action="SOS_ACKNOWLEDGED",
+            actor=acc,
+            actor_role="admin",
+            sos_alert_id=active_alerts[0].id,
+            details=f"Admin acknowledged SOS: {acc.name}",
+            lat=ride.live_lat,
+            lng=ride.live_lng,
+            now=now,
+        )
+        db.session.commit()
+        flash(f"SOS alert for ride {ride.ride_code} acknowledged.", "info")
+    next_target = request.form.get("next") or url_for("admin_safety_dashboard")
+    return redirect(next_target)
+
+
+@app.route("/admin/safety/sos/<int:ride_id>/resolve", methods=["POST"])
+@login_required("admin")
+def admin_resolve_sos(ride_id):
+    acc = current_account()
+    ride = Ride.query.get_or_404(ride_id)
+    resolution_note = (request.form.get("resolution_note") or "").strip()
+    if not resolution_note:
+        resolution_note = "Resolved by Cabour Administrator."
+
+    now = datetime.utcnow()
+    ride.sos_active = False
+    ride.sos_resolved_at = now
+
+    active_alerts = SOSAlert.query.filter(
+        SOSAlert.ride_id == ride.id,
+        SOSAlert.status.in_(["active", "acknowledged"]),
+    ).all()
+    for a in active_alerts:
+        a.status = "resolved"
+        a.resolved_at = now
+        a.resolved_by_id = acc.id
+        a.resolution_note = resolution_note
+
+    last_alert = active_alerts[0] if active_alerts else None
+    log_emergency_action(
+        ride_id=ride.id,
+        action="SOS_RESOLVED",
+        actor=acc,
+        actor_role="admin",
+        sos_alert_id=last_alert.id if last_alert else None,
+        details=f"Admin resolved SOS: {resolution_note}",
+        lat=ride.live_lat,
+        lng=ride.live_lng,
+        now=now,
+    )
+
+    if not ride.tracking_token:
+        ride.tracking_token = new_tracking_token()
+    tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
+    try:
+        send_sos_resolved_email(
+            app.config,
+            ride,
+            last_alert,
+            tracking_url,
+            resolved_by_name=f"{acc.name} (Administrator)",
+            resolution_note=resolution_note,
+            event_time=now,
+        )
+    except Exception as e:
+        app.logger.warning(f"Guardian SOS resolved email error: {e}")
+
+    db.session.commit()
+
+    try:
+        notify_sos_resolved(ride, resolved_by_role="administrator")
+    except Exception as e:
+        app.logger.warning(f"FCM notify_sos_resolved error: {e}")
+
+    flash(f"SOS alert for ride {ride.ride_code} resolved.", "success")
+    next_target = request.form.get("next") or url_for("admin_safety_dashboard")
+    return redirect(next_target)
 
 
 @app.route("/admin/approvals")
@@ -1431,7 +2652,8 @@ def admin_remove_account(account_id):
 @login_required("admin")
 def admin_rides():
     rides = Ride.query.order_by(Ride.created_at.desc()).all()
-    return render_template("admin/rides.html", rides=rides)
+    safety_summaries = {r.id: get_safety_summary(r, app.config) for r in rides}
+    return render_template("admin/rides.html", rides=rides, safety_summaries=safety_summaries)
 
 
 @app.route("/admin/rides/download")
@@ -1480,13 +2702,14 @@ def _rides_to_csv(rides, filename):
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["Ride ID", "Date", "User", "Captain", "Pickup", "Drop",
-                      "Vehicle", "Fare (INR)", "Payment", "Status"])
+                      "Vehicle", "Fare (INR)", "Payment", "Status", "SOS Active"])
     for r in rides:
         writer.writerow([
             r.ride_code, r.created_at.strftime("%Y-%m-%d %H:%M"),
             r.user.name if r.user else "", r.captain.name if r.captain else "-",
             r.pickup, r.drop, r.vehicle_type, r.fare,
             (r.payment_method or "-").upper(), r.status,
+            "YES" if r.sos_active else "NO",
         ])
     mem = io.BytesIO(buf.getvalue().encode("utf-8"))
     return send_file(mem, mimetype="text/csv", as_attachment=True, download_name=filename)
@@ -1855,20 +3078,16 @@ def api_voice_book():
         app.logger.warning(f"FCM notify_ride_requested error (voice book): {exc}")
 
     guardian_warning = None
-    if guardian_email:
+    if guardian_email or get_authorized_guardian_emails(ride):
         tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
-        body = f"""
-        <p>Hello,</p>
-        <p>{acc.name} has started a cab ride booked through Vijayawada Cabs.</p>
-        <p><b>Pickup:</b> {pickup_loc.name}<br><b>Drop:</b> {drop_loc.name}<br>
-           <b>Ride ID:</b> {ride.ride_code}</p>
-        <p>Track the ride live here: <a href="{tracking_url}">{tracking_url}</a></p>
-        """
-        mail_ok, mail_err = send_email(
-            Config, guardian_email, "Live tracking link for a Vijayawada Cabs ride", body
+        email_results = send_tracking_activation_email(
+            app.config, ride, tracking_url,
+            extra_recipients=[guardian_email] if guardian_email else None,
         )
-        if not mail_ok:
-            guardian_warning = mail_err
+        db.session.commit()
+        failed = [r for r in email_results if not r["ok"]]
+        if failed and guardian_email:
+            guardian_warning = failed[0]["error"]
 
     return jsonify({
         "ok": True,

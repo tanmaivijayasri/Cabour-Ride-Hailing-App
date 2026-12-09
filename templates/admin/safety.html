@@ -1,0 +1,168 @@
+{% extends "base.html" %}
+{% block title %}Admin Safety & SOS Dashboard — Vijayawada Cabs{% endblock %}
+{% block content %}
+<div class="dash-wrap">
+
+  <div class="greet-card" style="border-left: 6px solid #ef4444;">
+    <div>
+      <h1>Safety &amp; SOS Monitoring Center 🚨</h1>
+      <p>Real-time emergency response, unexpected-stop tracking, live maps, and incident resolution.</p>
+    </div>
+    {% if active_sos_alerts > 0 %}
+      <span class="status-chip rejected">{{ active_sos_alerts }} Active SOS</span>
+    {% else %}
+      <span class="status-chip approved">All Clear</span>
+    {% endif %}
+  </div>
+
+  <!-- Required Metrics -->
+  <div class="stat-strip">
+    <div class="stat-box"><div class="num">{{ total_sos_alerts }}</div><div class="lbl">Total SOS alerts</div></div>
+    <div class="stat-box"><div class="num" style="color:#b91c1c;">{{ active_sos_alerts }}</div><div class="lbl">Active SOS alerts</div></div>
+    <div class="stat-box"><div class="num" style="color:#16a34a;">{{ resolved_sos_alerts }}</div><div class="lbl">Resolved SOS alerts</div></div>
+    <div class="stat-box"><div class="num" style="color:#d97706;">{{ unexpected_stops_count }}</div><div class="lbl">Unexpected-stop events</div></div>
+    <div class="stat-box"><div class="num" style="color:#ea580c;">{{ need_help_count }}</div><div class="lbl">NEED HELP requests</div></div>
+    <div class="stat-box"><div class="num">{{ current_emergency_rides | length }}</div><div class="lbl">Current emergency rides</div></div>
+  </div>
+
+  <!-- Current Emergency Rides -->
+  <div class="panel">
+    <h2>Current Emergency Rides</h2>
+    {% if current_emergency_rides %}
+      {% for r in current_emergency_rides %}
+        {% set s = safety_summaries.get(r.id, {}) %}
+        <div class="panel" style="box-shadow:none; border:2px solid {% if s.sos_active %}#ef4444{% elif s.safety_code == 'NEED_HELP' %}#f97316{% else %}#eab308{% endif %}; margin-bottom:16px; {% if focus_ride_id == r.id %}background:#fffbeb;{% endif %}">
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
+            <div>
+              <h3 style="margin-bottom:4px;">{{ r.ride_code }} — {{ r.pickup }} &rarr; {{ r.drop }}</h3>
+              <p style="margin:0; font-size:.9rem;">
+                <b>Rider:</b> {{ r.user.name }} (<a href="tel:{{ r.user.phone }}">{{ r.user.phone }}</a>) &middot;
+                <b>Captain:</b> {% if r.captain %}{{ r.captain.name }} (<a href="tel:{{ r.captain.phone }}">{{ r.captain.phone }}</a> · {{ r.captain.vehicle_number }}){% else %}Unassigned{% endif %}
+              </p>
+              <p style="margin:4px 0 0; font-size:.85rem; color:var(--ink-soft);">
+                GPS: <span class="gps-badge {{ s.gps_status }}">{{ s.gps_label }}</span>
+                {% if s.live_lat and s.live_lng %}
+                  ({{ '%.5f'|format(s.live_lat) }}, {{ '%.5f'|format(s.live_lng) }} at {{ s.live_updated_at or 'N/A' }})
+                  &middot; <a href="{{ s.google_maps_url }}" target="_blank" rel="noopener" style="font-weight:700; color:var(--taxi-deep);">Google Maps →</a>
+                {% else %}
+                  Location unavailable
+                {% endif %}
+              </p>
+              {% if s.active_stop and s.active_stop.captain_reason %}
+                <p style="margin:6px 0 0; font-size:.86rem;"><b>Captain Stop Reason:</b> {{ s.active_stop.captain_reason }}{% if s.active_stop.captain_reason_details %} — {{ s.active_stop.captain_reason_details }}{% endif %}</p>
+              {% endif %}
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+              <span class="safety-badge {{ s.badge_class }}">{{ s.safety_label }}</span>
+              <a class="btn-solid" href="{{ url_for('admin_safety_ride_detail', ride_id=r.id) }}" style="border:none;">Live Map &amp; Details →</a>
+            </div>
+          </div>
+
+          {% if s.sos_active %}
+          <div style="margin-top:12px; display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+            {% if s.sos_status == 'active' %}
+            <form method="POST" action="{{ url_for('admin_acknowledge_sos', ride_id=r.id) }}">
+              <button type="submit" class="btn-solid" style="border:none; cursor:pointer; background:#d97706; color:#fff !important;">Acknowledge SOS</button>
+            </form>
+            {% endif %}
+            <form method="POST" action="{{ url_for('admin_resolve_sos', ride_id=r.id) }}" style="flex:1; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+              <input type="text" name="resolution_note" placeholder="Enter resolution note (required for audit)" required style="flex:1; min-width:220px; padding:9px 12px; border:1px solid #cbd5e1; border-radius:8px;">
+              <button type="submit" class="btn-block green" style="width:auto; padding:9px 18px;">Resolve SOS</button>
+            </form>
+          </div>
+          {% endif %}
+        </div>
+      {% endfor %}
+    {% else %}
+      <div class="empty-state" style="padding:26px;">No active emergency rides right now.</div>
+    {% endif %}
+  </div>
+
+  <!-- SOS Alert History -->
+  <div class="panel">
+    <h2>SOS Alert History</h2>
+    {% if sos_alerts %}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr>
+            <th>Ride ID</th><th>Triggered By</th><th>Rider</th><th>Captain</th><th>Location</th><th>Status</th><th>Created (UTC)</th><th>Resolution Note</th><th>Actions</th>
+          </tr></thead>
+          <tbody>
+            {% for a in sos_alerts %}
+            <tr>
+              <td><strong>{{ a.ride.ride_code }}</strong></td>
+              <td>{{ a.triggered_by | capitalize }} ({{ a.account.name if a.account else '' }})</td>
+              <td>{{ a.ride.user.name }}</td>
+              <td>{{ a.ride.captain.name if a.ride.captain else '-' }}</td>
+              <td>{% if a.latitude and a.longitude %}<a href="https://www.google.com/maps?q={{ a.latitude }},{{ a.longitude }}" target="_blank" rel="noopener">{{ '%.4f'|format(a.latitude) }}, {{ '%.4f'|format(a.longitude) }}</a>{% else %}Location unavailable{% endif %}</td>
+              <td><span class="pill {{ 'cancelled' if a.status == 'active' else ('pending' if a.status == 'acknowledged' else 'completed') }}">{{ a.status | upper }}</span></td>
+              <td>{{ a.created_at.strftime('%d %b %Y, %H:%M') }}</td>
+              <td>{{ a.resolution_note or '-' }}</td>
+              <td><a href="{{ url_for('admin_safety_ride_detail', ride_id=a.ride_id) }}" style="font-weight:700; color:var(--taxi-deep);">Inspect</a></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state" style="padding:24px;">No SOS alerts recorded yet.</div>
+    {% endif %}
+  </div>
+
+  <!-- Unexpected Stop History -->
+  <div class="panel">
+    <h2>Unexpected Stop Event History</h2>
+    {% if unexpected_stops %}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr>
+            <th>Ride ID</th><th>Rider</th><th>Captain</th><th>Duration</th><th>Status</th><th>Rider Response</th><th>Captain Reason</th><th>Detected (UTC)</th>
+          </tr></thead>
+          <tbody>
+            {% for st in unexpected_stops %}
+            <tr>
+              <td><a href="{{ url_for('admin_safety_ride_detail', ride_id=st.ride_id) }}"><strong>{{ st.ride.ride_code }}</strong></a></td>
+              <td>{{ st.rider.name if st.rider else '-' }}</td>
+              <td>{{ st.captain.name if st.captain else '-' }}</td>
+              <td>{{ (st.duration_seconds // 60) }}m {{ (st.duration_seconds % 60) }}s</td>
+              <td>{{ st.status }}</td>
+              <td>{{ st.rider_response or '-' }}</td>
+              <td>{{ st.captain_reason or '-' }}{% if st.captain_reason_details %} ({{ st.captain_reason_details }}){% endif %}</td>
+              <td>{{ st.detected_at.strftime('%d %b %Y, %H:%M') }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state" style="padding:24px;">No unexpected stops recorded yet.</div>
+    {% endif %}
+  </div>
+
+  <!-- Emergency Audit Log -->
+  <div class="panel">
+    <h2>Emergency Audit History</h2>
+    {% if audit_logs %}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>Time (UTC)</th><th>Ride</th><th>Actor</th><th>Action</th><th>Details</th></tr></thead>
+          <tbody>
+            {% for log in audit_logs %}
+            <tr>
+              <td>{{ log.created_at.strftime('%d %b %Y, %H:%M:%S') }}</td>
+              <td>{{ log.ride.ride_code if log.ride else log.ride_id }}</td>
+              <td>{{ (log.actor_role or 'system') | capitalize }}{% if log.actor %} ({{ log.actor.name }}){% endif %}</td>
+              <td><code>{{ log.action }}</code></td>
+              <td>{{ log.details or '-' }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state" style="padding:24px;">No emergency audit entries yet.</div>
+    {% endif %}
+  </div>
+
+</div>
+{% endblock %}

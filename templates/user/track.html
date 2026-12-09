@@ -1,16 +1,80 @@
 {% extends "base.html" %}
 {% block title %}Live tracking — Vijayawada Cabs{% endblock %}
 {% block content %}
-<div class="dash-wrap" style="max-width:560px;">
+<div class="dash-wrap" style="max-width:600px; padding-bottom: 96px;">
   <div class="panel">
-    <h2>Ride {{ ride.ride_code }}</h2>
-    <p><b>Rider:</b> {{ ride.user.name }}<br>
-       <b>Pickup:</b> {{ ride.pickup }}<br>
-       <b>Drop:</b> {{ ride.drop }}<br>
-       <b>Status:</b> <span class="pill {{ ride.status }}">{{ ride.status | capitalize }}</span></p>
+    <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:8px;">
+      <div>
+        <h2 style="margin-bottom:4px;">Ride {{ ride.ride_code }}</h2>
+        <p style="margin:0;">
+          <b>Rider:</b> {{ ride.user.name }}<br>
+          <b>Pickup:</b> {{ ride.pickup }}<br>
+          <b>Drop:</b> {{ ride.drop }}<br>
+          <b>Status:</b> <span class="pill {{ ride.status }}">{{ ride.status | capitalize }}</span>
+        </p>
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <span id="safety-badge" class="safety-badge {{ safety.badge_class if safety else '' }}">{{ safety.safety_label if safety else (ride.status | capitalize) }}</span>
+        <span id="gps-freshness-badge" class="gps-badge {{ safety.gps_status if safety else 'unavailable' }}">{{ safety.gps_label if safety else 'GPS Unavailable' }}</span>
+      </div>
+    </div>
+
+    <div id="safety-action-feedback" style="display:none; margin:12px 0; font-weight:600; font-size:.9rem;"></div>
+
+    <div id="sos-active-banner" class="alert-box-sos" style="display:{% if safety and safety.sos_active %}block{% else %}none{% endif %}; margin:14px 0;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+        <h3 style="color:#b91c1c; margin:0;">🚨 EMERGENCY SOS</h3>
+        <span id="sos-status-pill" class="pill cancelled">SOS Status: {{ (safety.sos_status if safety else 'active') | upper }}</span>
+      </div>
+      <p id="sos-active-meta" style="margin:0 0 10px; color:#991b1b; font-weight:700;">
+        {% if safety and safety.sos_active %}
+          Triggered by {{ (safety.sos_triggered_by or 'participant') | upper }} at {{ safety.sos_triggered_at or 'just now' }} · Location: {{ safety.location_display }}
+        {% endif %}
+      </p>
+      <p style="margin:0 0 10px;">
+        <a id="sos-gmaps-link" href="{{ safety.google_maps_url or '#' }}" target="_blank" rel="noopener" style="display:{% if safety and safety.google_maps_url %}inline-block{% else %}none{% endif %}; font-weight:700; color:#991b1b; text-decoration:underline;">Open Google Maps →</a>
+      </p>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <a href="tel:112" class="call-btn" style="background:#b91c1c;">🚨 Call 112</a>
+        <a href="tel:100" class="call-btn" style="background:#1d4ed8;">👮 Call 100</a>
+        <a href="tel:1091" class="call-btn" style="background:#be185d;">📞 Helpline 1091</a>
+      </div>
+    </div>
+
+    <div id="need-help-banner" class="alert-box-warn" style="display:{% if safety and safety.safety_code == 'NEED_HELP' %}block{% else %}none{% endif %}; margin:14px 0;">
+      <h3 style="color:#c2410c; margin:0 0 6px;">⚠️ RIDER REQUESTED HELP</h3>
+      <p style="margin:0 0 8px; color:#9a3412;">The rider selected NEED HELP during an unexpected stop.</p>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <a href="tel:112" class="call-btn" style="background:#b91c1c;">🚨 Call 112</a>
+        <a href="tel:100" class="call-btn" style="background:#1d4ed8;">👮 Call 100</a>
+        <a href="tel:1091" class="call-btn" style="background:#be185d;">📞 Helpline 1091</a>
+      </div>
+    </div>
+
+    <div id="stop-active-banner" class="alert-box-stop" style="display:{% if safety and safety.safety_code == 'UNEXPECTED_STOP' %}block{% else %}none{% endif %}; margin:14px 0;">
+      <h3 style="color:#a16207; margin:0 0 4px;">🟡 UNEXPECTED STOP DETECTED</h3>
+      <p style="margin:0; color:#713f12;">Vehicle has been stationary for an extended duration.</p>
+    </div>
+
+    <div id="captain-reason-banner" class="note-box" style="display:{% if safety and safety.active_stop and safety.active_stop.captain_reason %}block{% else %}none{% endif %}; margin:12px 0;">
+      <strong>Captain Stop Reason:</strong>
+      <span id="captain-reason-display-text">
+        {% if safety and safety.active_stop and safety.active_stop.captain_reason %}
+          {{ safety.active_stop.captain_reason }}{% if safety.active_stop.captain_reason_details %} — {{ safety.active_stop.captain_reason_details }}{% endif %}
+        {% endif %}
+      </span>
+    </div>
+
+    {% if can_trigger_sos %}
+    <div style="margin:14px 0;">
+      <button type="button" id="track-sos-btn" class="sos-trigger-btn" onclick="VC_Safety.openSOSModal({{ ride.id }})">
+        🚨 EMERGENCY SOS
+      </button>
+    </div>
+    {% endif %}
 
     {% if ride.captain %}
-    <div class="contact-row">
+    <div class="contact-row" style="margin:14px 0;">
       <div class="avatar">{{ ride.captain.name[0] | upper }}</div>
       <div>
         <div style="font-weight:700;">{{ ride.captain.name }}</div>
@@ -28,6 +92,28 @@
     {% endif %}
   </div>
 </div>
+
+{% if can_trigger_sos %}
+<div class="sos-floating-dock">
+  <button type="button" class="sos-floating-btn" onclick="VC_Safety.openSOSModal({{ ride.id }})">🚨 SOS</button>
+</div>
+<div id="sos-countdown-modal" class="safety-modal-overlay" style="display:none;">
+  <div class="safety-modal-card" style="text-align:center;">
+    <div class="safety-modal-header" style="background:#fee2e2; border-bottom:2px solid #ef4444;">
+      <h3 style="color:#b91c1c; margin:0;">🚨 EMERGENCY SOS COUNTDOWN</h3>
+    </div>
+    <div class="safety-modal-body">
+      <div id="sos-timer-circle" class="countdown-circle">5</div>
+      <p style="font-weight:700; margin:14px 0 6px;">Activating SOS in <span id="sos-countdown-seconds">5</span> seconds...</p>
+      <p style="font-size:.85rem; color:var(--ink-soft); margin-bottom:18px;">Cancel now if this was accidental. Your GPS coordinates will be shared upon activation.</p>
+      <div style="display:flex; gap:10px; justify-content:center;">
+        <button type="button" id="sos-trigger-now-btn" class="btn-solid" style="background:#b91c1c; color:#fff !important;" onclick="VC_Safety.confirmSOSNow({{ ride.id }})">ACTIVATE NOW</button>
+        <button type="button" class="btn-ghost" style="color:var(--ink); border-color:#cbd5e1;" onclick="VC_Safety.cancelSOSCountdown()">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endif %}
 {% endblock %}
 
 {% block extra_scripts %}

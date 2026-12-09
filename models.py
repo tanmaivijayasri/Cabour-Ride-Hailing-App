@@ -7,11 +7,11 @@ db = SQLAlchemy()
 
 
 class Account(db.Model):
-    """Single accounts table for user / captain / admin, distinguished by `role`."""
+    """Single accounts table for user / captain / guardian / admin, distinguished by `role`."""
     __tablename__ = "accounts"
 
     id = db.Column(db.Integer, primary_key=True)
-    role = db.Column(db.String(10), nullable=False)  # 'user' | 'captain' | 'admin'
+    role = db.Column(db.String(10), nullable=False)  # 'user' | 'captain' | 'guardian' | 'admin'
     name = db.Column(db.String(120), nullable=False)
     email = db.Column(db.String(150), unique=True, nullable=False)
     phone = db.Column(db.String(15), nullable=False)
@@ -38,6 +38,9 @@ class Account(db.Model):
     ola_phone = db.Column(db.String(15))
     rapido_token = db.Column(db.String(500))
     rapido_phone = db.Column(db.String(15))
+
+    # Secure rider-guardian linking code
+    guardian_link_code = db.Column(db.String(16))
 
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
@@ -91,6 +94,18 @@ class Ride(db.Model):
     live_lng = db.Column(db.Float)
     live_updated_at = db.Column(db.DateTime)
     live_visible_to_user = db.Column(db.Boolean, default=True)
+
+    # Unexpected Stop Detection tracking fields
+    stop_ref_lat = db.Column(db.Float)
+    stop_ref_lng = db.Column(db.Float)
+    stop_started_at = db.Column(db.DateTime)
+
+    # SOS Emergency fields (for BOTH rider and captain)
+    sos_active = db.Column(db.Boolean, default=False)
+    sos_triggered_by = db.Column(db.String(10))  # 'rider' | 'captain'
+    sos_triggered_at = db.Column(db.DateTime)
+    sos_resolved_at = db.Column(db.DateTime)
+    sos_notes = db.Column(db.String(255))
 
     fare = db.Column(db.Float, nullable=False)
     payment_method = db.Column(db.String(10))  # cash / qr
@@ -175,4 +190,114 @@ class DeviceToken(db.Model):
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     account = db.relationship("Account", backref=db.backref("device_tokens", lazy="dynamic", cascade="all, delete-orphan"))
+
+
+class GuardianLink(db.Model):
+    """Secure authorized link between a verified guardian and a rider account."""
+    __tablename__ = "guardian_links"
+
+    id = db.Column(db.Integer, primary_key=True)
+    rider_id = db.Column(db.Integer, db.ForeignKey("accounts.id"), nullable=False)
+    guardian_id = db.Column(db.Integer, db.ForeignKey("accounts.id"), nullable=True)
+
+    guardian_name = db.Column(db.String(120), nullable=False)
+    guardian_email = db.Column(db.String(150), nullable=False)
+    guardian_phone = db.Column(db.String(15), nullable=False)
+    link_code = db.Column(db.String(20))
+
+    # Status: 'pending' | 'active' | 'revoked'
+    status = db.Column(db.String(20), default="active", nullable=False)
+    initiated_by = db.Column(db.String(15), default="rider")  # 'rider' | 'guardian'
+
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    approved_at = db.Column(db.DateTime)
+    revoked_at = db.Column(db.DateTime)
+
+    rider = db.relationship("Account", foreign_keys=[rider_id], backref=db.backref("guardian_links", lazy="dynamic"))
+    guardian = db.relationship("Account", foreign_keys=[guardian_id], backref=db.backref("monitored_rider_links", lazy="dynamic"))
+
+
+class UnexpectedStop(db.Model):
+    """Records stationary episodes that meet or exceed the unexpected stop threshold."""
+    __tablename__ = "unexpected_stops"
+
+    id = db.Column(db.Integer, primary_key=True)
+    ride_id = db.Column(db.Integer, db.ForeignKey("rides.id"), nullable=False)
+    rider_id = db.Column(db.Integer, db.ForeignKey("accounts.id"), nullable=False)
+    captain_id = db.Column(db.Integer, db.ForeignKey("accounts.id"), nullable=True)
+
+    latitude = db.Column(db.Float, nullable=False)
+    longitude = db.Column(db.Float, nullable=False)
+    stop_started_at = db.Column(db.DateTime, nullable=False)
+    detected_at = db.Column(db.DateTime, default=datetime.utcnow)
+    duration_seconds = db.Column(db.Integer, default=0)
+    threshold_seconds = db.Column(db.Integer, default=900)
+
+    # Status: 'DETECTED', 'ACKNOWLEDGED', 'NEED_HELP', 'ESCALATED_TO_SOS', 'RESOLVED'
+    status = db.Column(db.String(30), default="DETECTED", nullable=False)
+
+    # Rider response: 'safe', 'need_help', 'sos'
+    rider_response = db.Column(db.String(20))
+    rider_response_at = db.Column(db.DateTime)
+
+    # Captain explanation
+    captain_reason = db.Column(db.String(100))
+    captain_reason_details = db.Column(db.Text)
+    captain_reason_at = db.Column(db.DateTime)
+
+    resolved_at = db.Column(db.DateTime)
+    resolution_reason = db.Column(db.String(100))
+
+    ride = db.relationship("Ride", backref=db.backref("unexpected_stops", lazy=True, order_by="desc(UnexpectedStop.detected_at)"))
+    rider = db.relationship("Account", foreign_keys=[rider_id])
+    captain = db.relationship("Account", foreign_keys=[captain_id])
+
+
+class SOSAlert(db.Model):
+    """Emergency SOS records triggered by either rider or captain."""
+    __tablename__ = "sos_alerts"
+
+    id = db.Column(db.Integer, primary_key=True)
+    ride_id = db.Column(db.Integer, db.ForeignKey("rides.id"), nullable=False)
+    triggered_by = db.Column(db.String(10), nullable=False)  # 'rider' | 'captain'
+    account_id = db.Column(db.Integer, db.ForeignKey("accounts.id"), nullable=False)
+
+    latitude = db.Column(db.Float)
+    longitude = db.Column(db.Float)
+
+    # Status: 'active', 'resolved', 'cancelled'
+    status = db.Column(db.String(15), default="active", nullable=False)
+    source = db.Column(db.String(30), default="sos_button")
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    resolved_at = db.Column(db.DateTime)
+    resolved_by_id = db.Column(db.Integer, db.ForeignKey("accounts.id"), nullable=True)
+    resolution_note = db.Column(db.Text)
+    notes = db.Column(db.String(255))
+
+    ride = db.relationship("Ride", backref=db.backref("sos_alerts", lazy=True, order_by="desc(SOSAlert.created_at)"))
+    account = db.relationship("Account", foreign_keys=[account_id])
+    resolved_by = db.relationship("Account", foreign_keys=[resolved_by_id])
+
+
+class EmergencyAuditLog(db.Model):
+    """Immutable audit log of emergency responses, notifications, and resolutions."""
+    __tablename__ = "emergency_audit_logs"
+
+    id = db.Column(db.Integer, primary_key=True)
+    ride_id = db.Column(db.Integer, db.ForeignKey("rides.id"), nullable=False)
+    sos_alert_id = db.Column(db.Integer, db.ForeignKey("sos_alerts.id"), nullable=True)
+    unexpected_stop_id = db.Column(db.Integer, db.ForeignKey("unexpected_stops.id"), nullable=True)
+    actor_id = db.Column(db.Integer, db.ForeignKey("accounts.id"), nullable=True)
+    actor_role = db.Column(db.String(20))
+
+    action = db.Column(db.String(50), nullable=False)
+    details = db.Column(db.Text)
+    latitude = db.Column(db.Float)
+    longitude = db.Column(db.Float)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    ride = db.relationship("Ride", backref=db.backref("audit_logs", lazy=True, order_by="desc(EmergencyAuditLog.created_at)"))
+    actor = db.relationship("Account", foreign_keys=[actor_id])
+    sos_alert = db.relationship("SOSAlert", foreign_keys=[sos_alert_id])
+    unexpected_stop = db.relationship("UnexpectedStop", foreign_keys=[unexpected_stop_id])
 

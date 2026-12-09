@@ -107,9 +107,14 @@ VC.pollLiveLocation = function (opts) {
       const data = await res.json();
       if (data.visible) {
         VC.renderMap(frameId, linkId, data.lat, data.lng);
-        statusEl.textContent = `Live — last updated ${data.updated_at || "just now"}`;
+        const gpsText = data.gps_status ? ` · GPS: ${data.gps_status.toUpperCase()}` : "";
+        statusEl.textContent = `Live — last updated ${data.updated_at || "just now"}${gpsText}`;
       } else {
-        statusEl.textContent = "Live location isn't available right now.";
+        const gpsText = data.gps_status ? ` (GPS: ${data.gps_status.toUpperCase()})` : "";
+        statusEl.textContent = `Live location isn't available right now${gpsText}.`;
+      }
+      if (data.safety && window.VC_Safety) {
+        window.VC_Safety.updateSafetyUI(data.safety);
       }
       if (data.status === "completed" && !opts.keepPollingAfterComplete) {
         return; // stop polling once the ride is over

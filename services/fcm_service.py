@@ -258,30 +258,181 @@ def notify_ride_completed(ride):
     return send_fcm_to_account(ride.user_id, title, body, data, channel_id="channel_rides")
 
 
-def notify_sos_alert(ride, triggered_by, alert_notes=""):
+def notify_sos_alert(ride, triggered_by, alert_notes="", sos_alert=None):
     """
-    Sends high-priority emergency notifications on SOS trigger.
+    Sends high-priority emergency notifications on SOS trigger via channel_sos.
+    Notifies Cabour admins, the other ride participant, and linked verified guardians.
     """
     from models import Account
+    from services.safety_service import get_authorized_guardian_accounts
 
     title = "🚨 EMERGENCY SOS ALERT!"
-    body = f"SOS triggered by {triggered_by.capitalize()} on Ride {ride.ride_code} ({ride.pickup} -> {ride.drop})! {alert_notes}".strip()
-    data = {
+    has_coords = ride.live_lat is not None and ride.live_lng is not None
+    if has_coords:
+        coords = f" Location: {ride.live_lat:.5f}, {ride.live_lng:.5f} (https://www.google.com/maps?q={ride.live_lat},{ride.live_lng})."
+    else:
+        coords = " Location unavailable."
+    body = f"SOS triggered by {triggered_by.capitalize()} on Ride {ride.ride_code} ({ride.pickup} -> {ride.drop}).{coords} {alert_notes}".strip()
+
+    base_data = {
         "type": "sos_alert",
         "ride_id": ride.id,
         "ride_code": ride.ride_code,
         "triggered_by": triggered_by,
-        "url": f"/admin/rides",
-        "channel_id": "channel_sos"
+        "sos_alert_id": sos_alert.id if sos_alert else "",
+        "google_maps_url": f"https://www.google.com/maps?q={ride.live_lat},{ride.live_lng}" if has_coords else "",
+        "channel_id": "channel_sos",
     }
 
-    # Notify admins
+    total_sent = 0
+
+    # 1. Notify all active admins -> opens Admin Safety Dashboard
     admins = Account.query.filter_by(role="admin", removed=False).all()
     for admin in admins:
-        send_fcm_to_account(admin.id, title, body, data, channel_id="channel_sos")
+        admin_data = {**base_data, "url": f"/admin/safety?ride_id={ride.id}"}
+        total_sent += send_fcm_to_account(admin.id, title, body, admin_data, channel_id="channel_sos")
 
-    # If triggered by rider, notify captain too
+    # 2. Notify the other ride participant -> opens their active ride screen
     if triggered_by == "rider" and ride.captain_id:
-        send_fcm_to_account(ride.captain_id, title, body, data, channel_id="channel_sos")
+        cap_data = {**base_data, "url": "/captain/rides"}
+        total_sent += send_fcm_to_account(ride.captain_id, title, body, cap_data, channel_id="channel_sos")
     elif triggered_by == "captain" and ride.user_id:
-        send_fcm_to_account(ride.user_id, title, body, data, channel_id="channel_sos")
+        rider_data = {**base_data, "url": f"/user/rides/{ride.id}"}
+        total_sent += send_fcm_to_account(ride.user_id, title, body, rider_data, channel_id="channel_sos")
+
+    # 3. Notify linked verified guardians -> opens Guardian live tracking
+    for guardian in get_authorized_guardian_accounts(ride):
+        g_data = {**base_data, "url": f"/guardian/rides/{ride.id}/track"}
+        total_sent += send_fcm_to_account(guardian.id, title, body, g_data, channel_id="channel_sos")
+
+    return total_sent
+
+
+def notify_unexpected_stop(ride, stop_event):
+    """Notifies rider, captain, and linked verified guardians of an unexpected stop via channel_sos."""
+    from services.safety_service import get_authorized_guardian_accounts
+
+    mins = (stop_event.duration_seconds or 0) // 60
+    dur_str = f"{mins}m" if mins > 0 else f"{stop_event.duration_seconds or 0}s"
+    title = "⚠️ Unexpected Stop Detected"
+    body = f"Ride {ride.ride_code} ({ride.pickup} -> {ride.drop}) has been stationary for {dur_str}. Please confirm safety."
+    base_data = {
+        "type": "unexpected_stop",
+        "ride_id": ride.id,
+        "ride_code": ride.ride_code,
+        "stop_id": stop_event.id,
+        "channel_id": "channel_sos",
+    }
+
+    total_sent = 0
+    if ride.user_id:
+        total_sent += send_fcm_to_account(
+            ride.user_id, title, body, {**base_data, "url": f"/user/rides/{ride.id}"}, channel_id="channel_sos"
+        )
+    if ride.captain_id:
+        total_sent += send_fcm_to_account(
+            ride.captain_id,
+            title,
+            f"Vehicle stationary for {dur_str} on Ride {ride.ride_code}. Please select a stop reason.",
+            {**base_data, "url": "/captain/rides"},
+            channel_id="channel_sos",
+        )
+    for guardian in get_authorized_guardian_accounts(ride):
+        total_sent += send_fcm_to_account(
+            guardian.id, title, body, {**base_data, "url": f"/guardian/rides/{ride.id}/track"}, channel_id="channel_sos"
+        )
+    return total_sent
+
+
+def notify_need_help(ride, stop_event):
+    """Notifies guardians, admins, and captain when rider selects NEED HELP via channel_sos."""
+    from models import Account
+    from services.safety_service import get_authorized_guardian_accounts
+
+    title = "⚠️ RIDER NEEDS HELP!"
+    body = f"{ride.user.name} selected NEED HELP during an unexpected stop on Ride {ride.ride_code}."
+    base_data = {
+        "type": "need_help",
+        "ride_id": ride.id,
+        "ride_code": ride.ride_code,
+        "stop_id": stop_event.id,
+        "channel_id": "channel_sos",
+    }
+
+    total_sent = 0
+    for admin in Account.query.filter_by(role="admin", removed=False).all():
+        total_sent += send_fcm_to_account(
+            admin.id, title, body, {**base_data, "url": f"/admin/safety?ride_id={ride.id}"}, channel_id="channel_sos"
+        )
+    for guardian in get_authorized_guardian_accounts(ride):
+        total_sent += send_fcm_to_account(
+            guardian.id, title, body, {**base_data, "url": f"/guardian/rides/{ride.id}/track"}, channel_id="channel_sos"
+        )
+    if ride.captain_id:
+        total_sent += send_fcm_to_account(
+            ride.captain_id, title, body, {**base_data, "url": "/captain/rides"}, channel_id="channel_sos"
+        )
+    return total_sent
+
+
+def notify_stop_reason(ride, stop_event):
+    """Notifies rider and linked verified guardians when captain submits a stop reason."""
+    from services.safety_service import get_authorized_guardian_accounts
+
+    reason = stop_event.captain_reason or "Update"
+    title = "ℹ️ Captain Stop Reason Update"
+    body = f"Ride {ride.ride_code}: Captain reported stop reason '{reason}'."
+    if stop_event.captain_reason_details:
+        body += f" ({stop_event.captain_reason_details})"
+    base_data = {
+        "type": "stop_reason",
+        "ride_id": ride.id,
+        "ride_code": ride.ride_code,
+        "stop_id": stop_event.id,
+        "channel_id": "channel_rides",
+    }
+
+    total_sent = 0
+    if ride.user_id:
+        total_sent += send_fcm_to_account(
+            ride.user_id, title, body, {**base_data, "url": f"/user/rides/{ride.id}"}, channel_id="channel_rides"
+        )
+    for guardian in get_authorized_guardian_accounts(ride):
+        total_sent += send_fcm_to_account(
+            guardian.id, title, body, {**base_data, "url": f"/guardian/rides/{ride.id}/track"}, channel_id="channel_rides"
+        )
+    return total_sent
+
+
+def notify_sos_resolved(ride, resolved_by_role="admin"):
+    """Notifies rider, captain, admins, and guardians that an SOS alert was resolved."""
+    from models import Account
+    from services.safety_service import get_authorized_guardian_accounts
+
+    title = "✅ SOS Alert Resolved"
+    body = f"The SOS alert for Ride {ride.ride_code} was marked resolved by {resolved_by_role}."
+    base_data = {
+        "type": "sos_resolved",
+        "ride_id": ride.id,
+        "ride_code": ride.ride_code,
+        "channel_id": "channel_sos",
+    }
+
+    total_sent = 0
+    if ride.user_id:
+        total_sent += send_fcm_to_account(
+            ride.user_id, title, body, {**base_data, "url": f"/user/rides/{ride.id}"}, channel_id="channel_sos"
+        )
+    if ride.captain_id:
+        total_sent += send_fcm_to_account(
+            ride.captain_id, title, body, {**base_data, "url": "/captain/rides"}, channel_id="channel_sos"
+        )
+    for guardian in get_authorized_guardian_accounts(ride):
+        total_sent += send_fcm_to_account(
+            guardian.id, title, body, {**base_data, "url": f"/guardian/rides/{ride.id}/track"}, channel_id="channel_sos"
+        )
+    for admin in Account.query.filter_by(role="admin", removed=False).all():
+        total_sent += send_fcm_to_account(
+            admin.id, title, body, {**base_data, "url": f"/admin/safety?ride_id={ride.id}"}, channel_id="channel_sos"
+        )
+    return total_sent

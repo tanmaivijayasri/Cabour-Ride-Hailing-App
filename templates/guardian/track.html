@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}Guardian Live Track — {{ ride.ride_code }}{% endblock %}
+{% block content %}
+<div class="dash-wrap" style="max-width:680px;">
+  <div class="panel">
+    <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:8px;">
+      <div>
+        <a href="{{ url_for('guardian_dashboard') }}" style="font-size:.84rem; color:var(--taxi-deep); font-weight:700;">← Back to Guardian Dashboard</a>
+        <h2 style="margin:6px 0 4px;">Ride {{ ride.ride_code }}</h2>
+        <p style="margin:0;">
+          <b>Rider:</b> {{ ride.user.name }} (<a href="tel:{{ ride.user.phone }}">{{ ride.user.phone }}</a>)<br>
+          <b>Pickup:</b> {{ ride.pickup }} &rarr; <b>Drop:</b> {{ ride.drop }}<br>
+          <b>Status:</b> <span class="pill {{ ride.status }}">{{ ride.status | capitalize }}</span>
+        </p>
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <span id="safety-badge" class="safety-badge {{ safety.badge_class }}">{{ safety.safety_label }}</span>
+        <span id="gps-freshness-badge" class="gps-badge {{ safety.gps_status }}">{{ safety.gps_label }}</span>
+      </div>
+    </div>
+
+    <div id="sos-active-banner" class="alert-box-sos" style="display:{% if safety.sos_active %}block{% else %}none{% endif %}; margin:14px 0;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+        <h3 style="color:#b91c1c; margin:0;">🚨 EMERGENCY SOS</h3>
+        <span id="sos-status-pill" class="pill cancelled">SOS Status: {{ safety.sos_status | upper }}</span>
+      </div>
+      <p id="sos-active-meta" style="margin:0 0 8px; color:#991b1b; font-weight:700;">
+        Triggered by {{ (safety.sos_triggered_by or 'participant') | upper }} at {{ safety.sos_triggered_at or 'just now' }} · Location: {{ safety.location_display }}.
+      </p>
+      <p style="margin:0 0 10px;">
+        <a id="sos-gmaps-link" href="{{ safety.google_maps_url or '#' }}" target="_blank" rel="noopener" style="display:{% if safety.google_maps_url %}inline-block{% else %}none{% endif %}; font-weight:700; color:#991b1b; text-decoration:underline;">Open Google Maps →</a>
+      </p>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <a href="tel:112" class="call-btn" style="background:#b91c1c;">🚨 Call 112 (Emergency)</a>
+        <a href="tel:100" class="call-btn" style="background:#1d4ed8;">👮 Call 100 (Police)</a>
+        <a href="tel:1091" class="call-btn" style="background:#be185d;">📞 Women Helpline 1091</a>
+      </div>
+    </div>
+
+    <div id="need-help-banner" class="alert-box-warn" style="display:{% if safety.safety_code == 'NEED_HELP' %}block{% else %}none{% endif %}; margin:14px 0;">
+      <h3 style="color:#c2410c; margin:0 0 6px;">⚠️ RIDER REQUESTED HELP</h3>
+      <p style="margin:0 0 8px; color:#9a3412;">Rider selected NEED HELP during an unexpected stop.</p>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <a href="tel:112" class="call-btn" style="background:#b91c1c;">🚨 Call 112</a>
+        <a href="tel:100" class="call-btn" style="background:#1d4ed8;">👮 Call 100</a>
+        <a href="tel:1091" class="call-btn" style="background:#be185d;">📞 Helpline 1091</a>
+      </div>
+    </div>
+
+    <div id="stop-active-banner" class="alert-box-stop" style="display:{% if safety.safety_code == 'UNEXPECTED_STOP' %}block{% else %}none{% endif %}; margin:14px 0;">
+      <h3 style="color:#a16207; margin:0 0 4px;">🟡 UNEXPECTED STOP DETECTED</h3>
+      <p style="margin:0; color:#713f12;">Vehicle has been stationary for an extended duration.</p>
+    </div>
+
+    <div id="captain-reason-banner" class="note-box" style="display:{% if safety.active_stop and safety.active_stop.captain_reason %}block{% else %}none{% endif %}; margin:12px 0;">
+      <strong>Captain Stop Reason:</strong>
+      <span id="captain-reason-display-text">
+        {% if safety.active_stop and safety.active_stop.captain_reason %}
+          {{ safety.active_stop.captain_reason }}{% if safety.active_stop.captain_reason_details %} — {{ safety.active_stop.captain_reason_details }}{% endif %}
+        {% endif %}
+      </span>
+    </div>
+
+    {% if ride.captain %}
+    <div class="contact-row" style="margin:14px 0;">
+      <div class="avatar">{{ ride.captain.name[0] | upper }}</div>
+      <div>
+        <div style="font-weight:700;">Captain: {{ ride.captain.name }}</div>
+        <div style="font-size:.82rem; color:var(--ink-soft);">{{ ride.captain.vehicle_type | capitalize }} · {{ ride.captain.vehicle_number }}</div>
+      </div>
+      <a class="call-btn" href="tel:{{ ride.captain.phone }}">📞 {{ ride.captain.phone }}</a>
+    </div>
+
+    <h3 style="margin-bottom:8px;">Live Ride Location</h3>
+    <div class="map-box"><iframe id="live-frame" loading="lazy"></iframe></div>
+    <div class="map-status" id="live-status">Waiting for live location update...</div>
+    <a class="map-open-link" id="live-link" href="#" target="_blank" rel="noopener">Open in OpenStreetMap →</a>
+    {% else %}
+    <p>Waiting for a captain to accept this ride.</p>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+{% if ride.captain %}
+<script>
+  VC.pollLiveLocation({
+    url: "{{ url_for('guardian_ride_live', ride_id=ride.id) }}",
+    frameId: "live-frame", linkId: "live-link", statusId: "live-status",
+    intervalMs: 5000, keepPollingAfterComplete: false
+  });
+</script>
+{% endif %}
+{% endblock %}
