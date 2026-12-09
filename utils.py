@@ -363,11 +363,21 @@ def _send_via_smtp(config, to_email, subject, body_html):
 
 
 def send_email(config, to_email, subject, body_html):
-    """Send an HTML email via Resend HTTPS API (when configured) or SMTP with timeout.
+    """Send an HTML email via Resend HTTPS API (when configured), falling back to SMTP if configured.
     Returns (ok: bool, error: str|None)."""
     resend_api_key = str(_cfg_get(config, "RESEND_API_KEY", "") or "").strip()
     if resend_api_key:
-        return _send_via_resend(config, to_email, subject, body_html, resend_api_key)
+        ok, resend_err = _send_via_resend(config, to_email, subject, body_html, resend_api_key)
+        if ok:
+            return True, None
+        mail_user = str(_cfg_get(config, "MAIL_USERNAME", "") or "").strip()
+        mail_password = str(_cfg_get(config, "MAIL_PASSWORD", "") or "").strip()
+        if mail_user and mail_password:
+            smtp_ok, smtp_err = _send_via_smtp(config, to_email, subject, body_html)
+            if smtp_ok:
+                return True, None
+            return False, f"{resend_err} | SMTP fallback: {smtp_err}"
+        return False, resend_err
     return _send_via_smtp(config, to_email, subject, body_html)
 
 

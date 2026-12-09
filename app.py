@@ -2058,9 +2058,12 @@ def trigger_sos(ride_id):
     )
 
     tracking_url = url_for("track_ride", token=ride.tracking_token, _external=True)
+    email_results = []
+    email_exception = None
     try:
-        send_sos_activated_email(app.config, ride, sos_alert, tracking_url, event_time=now)
+        email_results = send_sos_activated_email(app.config, ride, sos_alert, tracking_url, event_time=now) or []
     except Exception as e:
+        email_exception = str(e)
         app.logger.warning(f"Guardian SOS email error: {e}")
 
     db.session.commit()
@@ -2070,12 +2073,32 @@ def trigger_sos(ride_id):
     except Exception as e:
         app.logger.warning(f"FCM notify_sos_alert error: {e}")
 
+    sent_emails = [r["email"] for r in email_results if r.get("ok")]
+    failed_emails = [r for r in email_results if not r.get("ok")]
+    email_warning = None
+    if email_exception:
+        email_warning = f"Guardian email failed: {email_exception}"
+    elif failed_emails and not sent_emails:
+        email_warning = f"Guardian email could not be sent ({failed_emails[0].get('error') or 'delivery error'})."
+    elif not email_results:
+        email_warning = "No guardian email is linked to this ride."
+
     summary = get_safety_summary(ride, app.config)
+    resp_message = f"🚨 SOS Emergency Activated by {triggered_by.capitalize()}!"
+    if sent_emails:
+        resp_message += f" Guardian alerted ({', '.join(sent_emails)})."
+    elif email_warning:
+        resp_message += f" Note: {email_warning}"
+
     return jsonify({
         "ok": True,
         "already_active": False,
         "sos_alert_id": sos_alert.id,
-        "message": f"🚨 SOS Emergency Activated by {triggered_by.capitalize()}! Guardian, ride participant, and admin alerted.",
+        "email_sent": bool(sent_emails),
+        "email_recipients": sent_emails,
+        "email_errors": [r.get("error") for r in failed_emails if r.get("error")],
+        "email_warning": email_warning,
+        "message": resp_message,
         "safety": summary,
     })
 

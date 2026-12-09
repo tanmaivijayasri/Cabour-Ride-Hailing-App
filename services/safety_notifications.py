@@ -6,14 +6,17 @@ from services.safety_service import get_authorized_guardian_emails, log_emergenc
 
 def _format_captain_block(ride):
     if not ride.captain:
-        return "<p><b>Captain:</b> Not assigned yet</p>"
+        return "<p><b>Driver / Captain:</b> Not assigned yet</p>"
     c = ride.captain
-    vtype = (c.vehicle_type or ride.vehicle_type or "").capitalize()
+    vtype = (c.vehicle_type or ride.vehicle_type or "N/A").capitalize()
     vnum = c.vehicle_number or "N/A"
+    phone = c.phone or "N/A"
+    phone_html = f"<a href='tel:{escape(phone)}'>{escape(phone)}</a>" if c.phone else "N/A"
     return (
-        f"<p><b>Captain:</b> {escape(c.name)}<br>"
-        f"<b>Captain Contact:</b> <a href='tel:{escape(c.phone)}'>{escape(c.phone)}</a><br>"
-        f"<b>Vehicle:</b> {escape(vtype)} ({escape(vnum)})</p>"
+        f"<p><b>Driver / Captain Name:</b> {escape(c.name)}<br>"
+        f"<b>Driver Phone Number:</b> {phone_html}<br>"
+        f"<b>Vehicle Type:</b> {escape(vtype)}<br>"
+        f"<b>Vehicle Number:</b> {escape(vnum)}</p>"
     )
 
 
@@ -21,7 +24,7 @@ def _format_location_block(ride, lat=None, lng=None):
     use_lat = lat if lat is not None else ride.live_lat
     use_lng = lng if lng is not None else ride.live_lng
     if use_lat is None or use_lng is None:
-        return "<p><b>Latest Location:</b> Location unavailable (GPS coordinates were not available)</p>"
+        return "<p><b>Location:</b> Location unavailable (GPS coordinates were not available)</p>"
     gmaps_url = f"https://www.google.com/maps?q={use_lat},{use_lng}"
     osm_url = f"https://www.openstreetmap.org/?mlat={use_lat}&mlon={use_lng}#map=16/{use_lat}/{use_lng}"
     updated = ride.live_updated_at.strftime("%Y-%m-%d %H:%M:%S UTC") if ride.live_updated_at else "Just now"

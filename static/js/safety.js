@@ -121,7 +121,7 @@ window.VC_Safety = window.VC_Safety || {};
       .then((r) => r.json())
       .then((data) => {
         if (data.ok) {
-          setFeedback("safety-action-feedback", data.message || "Emergency SOS Activated!", false);
+          setFeedback("safety-action-feedback", data.message || "Emergency SOS Activated!", Boolean(data.email_warning));
           if (data.safety) VC_Safety.updateSafetyUI(data.safety);
         } else {
           setFeedback("safety-action-feedback", data.error || "Could not activate SOS.", true);

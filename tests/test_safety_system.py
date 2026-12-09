@@ -257,7 +257,10 @@ class CabourSafetySystemTests(unittest.TestCase):
         self.assertEqual(sos_emails[0]["to"], "guardian@cabour.test")
         self.assertIn("Ananya Rao", html)
         self.assertIn("Lakshmi Devi", html)
+        self.assertIn("Driver Phone Number", html)
         self.assertIn("9876543212", html)
+        self.assertIn("Vehicle Number", html)
+        self.assertIn("AP16AB1234", html)
         self.assertIn("VJA-SAFE001", html)
         self.assertIn("16.512300, 80.634500", html)
         self.assertIn("https://www.google.com/maps?q=16.5123,80.6345", html)
@@ -265,6 +268,8 @@ class CabourSafetySystemTests(unittest.TestCase):
         self.assertIn("112", html)
         self.assertIn("100", html)
         self.assertIn("1091", html)
+        self.assertTrue(data["email_sent"])
+        self.assertIsNone(data["email_warning"])
         self.assertEqual(data["safety"]["google_maps_url"], "https://www.google.com/maps?q=16.5123,80.6345")
 
         # Unverified and unauthorized guardians must NOT receive emails or FCM
@@ -900,6 +905,39 @@ class CabourSafetySystemTests(unittest.TestCase):
             booked = Ride.query.filter_by(user_id=new_user_id).first()
             self.assertIsNotNone(booked)
             self.assertEqual(booked.status, "requested")
+
+    def test_18_resend_fallback_to_smtp_and_sos_email_warning(self):
+        from utils import send_email
+        with patch("utils._send_via_resend", return_value=(False, "Resend 403 restriction")) as m_resend, \
+             patch("utils._send_via_smtp", return_value=(True, None)) as m_smtp:
+            ok, err = send_email(
+                {
+                    "RESEND_API_KEY": "re_test_key",
+                    "MAIL_SERVER": "smtp.gmail.com",
+                    "MAIL_USERNAME": "sender@gmail.com",
+                    "MAIL_PASSWORD": "abcdefghijklmnop",
+                },
+                "guardian@example.com",
+                "SOS Subject",
+                "<p>Body</p>",
+            )
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            m_resend.assert_called_once()
+            m_smtp.assert_called_once()
+
+        # If email delivery fails during SOS, API warns honestly while activating SOS
+        self._email_patcher.stop()
+        with patch("services.safety_notifications.send_email", return_value=(False, "Email delivery is not configured")):
+            self._login("ananya@cabour.test", "RiderPass123")
+            res = self.client.post(f"/api/rides/{self.ride_id}/sos", json={"lat": 16.51, "lng": 80.63})
+            self.assertEqual(res.status_code, 200)
+            payload = res.get_json()
+            self.assertTrue(payload["ok"])
+            self.assertFalse(payload["email_sent"])
+            self.assertIn("Email delivery is not configured", payload["email_warning"])
+            self.assertIn("could not be sent", payload["message"])
+        self._email_patcher.start()
 
 
 if __name__ == "__main__":
